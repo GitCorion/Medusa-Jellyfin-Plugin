@@ -362,6 +362,110 @@ public class MedusaContractTests
     }
 
     [Fact]
+    public async Task Status_WhenFallbackStillPointsToDeadRelease_FollowsRecommendedReadyRelease()
+    {
+        const string versions = """
+            "versions": [
+              {"release_id": 17737, "label": "1080p Cast", "available": true, "compatible": true},
+              {"release_id": 17735, "label": "4K Cast", "available": false, "compatible": true}
+            ]
+            """;
+        var pinnedCold = """
+            {
+              "key": "movie:tmdb:587",
+              "release_id": 17735,
+              "recommended_release_id": 17737,
+              "stream_generation": 1,
+              "stream_switch_reason": "buffer_stalled",
+              "stream_ready": false,
+              "state": "COLD",
+              "playback_state": "idle",
+              "source": "torrent",
+              "reason": "requested_release",
+              "progress": 0.0,
+              "speed_bps": 0,
+            """ + versions + "\n}";
+        var unpinnedStillDead = """
+            {
+              "key": "movie:tmdb:587",
+              "release_id": 17735,
+              "recommended_release_id": 17737,
+              "stream_generation": 1,
+              "stream_switch_reason": "buffer_stalled",
+              "stream_ready": false,
+              "state": "COLD",
+              "playback_state": "idle",
+              "source": "torrent",
+              "reason": "requested_release",
+              "progress": 0.0,
+              "speed_bps": 0,
+            """ + versions + "\n}";
+        var recommendedReady = """
+            {
+              "key": "movie:tmdb:587",
+              "release_id": 17737,
+              "recommended_release_id": 17737,
+              "stream_generation": 1,
+              "stream_switch_reason": "buffer_stalled",
+              "stream_ready": true,
+              "state": "SEEDING",
+              "playback_state": "ready",
+              "source": "local_seed",
+              "reason": "requested_release",
+              "progress": 1.0,
+              "speed_bps": 0,
+            """ + versions + "\n}";
+
+        var path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.strm");
+        File.WriteAllText(
+            path,
+            "http://127.0.0.1:8773/play?key=movie%3Atmdb%3A587&release=17735&download=0\n");
+        try
+        {
+            var handler = new SequenceHandler(
+                (HttpStatusCode.OK, pinnedCold),
+                (HttpStatusCode.OK, unpinnedStillDead),
+                (HttpStatusCode.OK, recommendedReady));
+            var proxy = new CatalogoProxyClient(new HttpClient(handler));
+            var item = new Movie
+            {
+                Path = path,
+                RunTimeTicks = 7500L * TimeSpan.TicksPerSecond
+            };
+            var library = DispatchProxy.Create<ILibraryManager, LibraryManagerProxy>();
+            ((LibraryManagerProxy)(object)library).Handler =
+                (method, _) => method.Name == nameof(ILibraryManager.GetItemById)
+                    ? item
+                    : throw new NotSupportedException(method.Name);
+
+            var controller = new CatalogoController(
+                library, proxy, NullLogger<CatalogoController>.Instance);
+
+            var result = await controller.Status(
+                Guid.NewGuid(), release: 17735, CancellationToken.None,
+                maxWidth: 1920, supports4k: false, supportsDv: false);
+
+            var ok = Assert.IsType<OkObjectResult>(result);
+            var json = ToJson(ok.Value);
+            Assert.Equal(17737, json.GetProperty("release_id").GetInt32());
+            Assert.Equal(17737, json.GetProperty("recommended_release_id").GetInt32());
+            var status = json.GetProperty("status");
+            Assert.True(status.GetProperty("stream_ready").GetBoolean());
+            Assert.Equal("SEEDING", status.GetProperty("state").GetString());
+            Assert.Equal(17737, status.GetProperty("release_id").GetInt32());
+
+            Assert.Equal(3, handler.Requests.Count);
+            Assert.Contains("release=17735", handler.Requests[0].RequestUri!.ToString());
+            Assert.DoesNotContain("release=", handler.Requests[1].RequestUri!.ToString());
+            Assert.Contains("release=17737", handler.Requests[2].RequestUri!.ToString());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public async Task Status_WhenPinnedReleaseIsCold_DoesNotFallback()
     {
         const string coldBody = """

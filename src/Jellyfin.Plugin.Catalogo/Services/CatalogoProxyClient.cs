@@ -114,9 +114,43 @@ public class CatalogoProxyClient
                 .ConfigureAwait(false);
             if (IsPlayableOrActiveStatus(fallback))
             {
-                var fallbackRelease = ReadInt32(fallback, "release_id")
-                    ?? ReadInt32(fallback, "recommended_release_id");
-                return (fallback, fallbackRelease, true);
+                var fallbackReleaseId = ReadInt32(fallback, "release_id");
+                var recommendedReleaseId = ReadInt32(fallback, "recommended_release_id");
+                var effectiveFallback = fallbackReleaseId ?? recommendedReleaseId;
+
+                // TOD mantiene `release_id` apuntando al último torrent conocido,
+                // aunque haya sido sustituido. Si ese release sigue sin estar
+                // listo y TOD recomienda otro disponible, hay que consultar y
+                // usar ese recomendado; si no, el reproductor reintenta
+                // siempre la misma fuente muerta.
+                if (!IsReadyStatus(fallback)
+                    && recommendedReleaseId is int recommended
+                    && recommended != fallbackReleaseId
+                    && IsRecommendedAvailable(fallback, recommended))
+                {
+                    try
+                    {
+                        var readyStatus = await GetStatusAsync(
+                                key, recommended, maxWidth, supports4k, supportsDv,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                        if (IsPlayableOrActiveStatus(readyStatus))
+                        {
+                            return (
+                                readyStatus,
+                                ReadInt32(readyStatus, "release_id") ?? recommended,
+                                true);
+                        }
+                    }
+                    catch (CatalogoProxyException)
+                    {
+                        // Si la consulta falla, seguimos apuntando al recomendado.
+                    }
+
+                    effectiveFallback = recommended;
+                }
+
+                return (fallback, effectiveFallback, true);
             }
         }
         catch (CatalogoProxyException)
@@ -183,6 +217,72 @@ public class CatalogoProxyClient
             var progress = ReadDouble(status, "progress") ?? 0.0;
             var speedBps = ReadInt64(status, "speed_bps") ?? 0;
             if (progress <= 0.0001 && speedBps <= 0)
+            {
+                return true;
+            }
+        }
+
+        // TOD puede recomendar explícitamente otra versión disponible aunque
+        // el release consultado esté frío y no haya habido un cambio de stream.
+        var currentRelease = ReadInt32(status, "release_id");
+        var recommended = ReadInt32(status, "recommended_release_id");
+        if (recommended is int rec && rec != currentRelease
+            && IsRecommendedAvailable(status, rec))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Indica si el estado de TOD corresponde a un fichero listo para reproducir.
+    /// </summary>
+    private static bool IsReadyStatus(JsonElement status)
+    {
+        if (status.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        if (status.TryGetProperty("stream_ready", out var readyProp)
+            && readyProp.ValueKind == JsonValueKind.True)
+        {
+            return true;
+        }
+
+        var source = ReadString(status, "source");
+        var state = ReadString(status, "state");
+        return source is "library" or "local_seed"
+            && state is "SEEDING" or "AVAILABLE"
+                or "SEEDING_LOCAL" or "AVAILABLE_LOCAL";
+    }
+
+    /// <summary>
+    /// Comprueba que TOD anuncia el release recomendado como disponible y
+    /// compatible en su lista de versiones.
+    /// </summary>
+    private static bool IsRecommendedAvailable(JsonElement status, int releaseId)
+    {
+        if (status.ValueKind != JsonValueKind.Object
+            || !status.TryGetProperty("versions", out var versions)
+            || versions.ValueKind != JsonValueKind.Array)
+        {
+            return false;
+        }
+
+        foreach (var version in versions.EnumerateArray())
+        {
+            if (version.ValueKind != JsonValueKind.Object
+                || ReadInt32(version, "release_id") != releaseId)
+            {
+                continue;
+            }
+
+            if (version.TryGetProperty("available", out var available)
+                && available.ValueKind == JsonValueKind.True
+                && (!version.TryGetProperty("compatible", out var compatible)
+                    || compatible.ValueKind != JsonValueKind.False))
             {
                 return true;
             }
