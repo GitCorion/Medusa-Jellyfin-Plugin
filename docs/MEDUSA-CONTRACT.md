@@ -86,6 +86,22 @@ Medusa usa, entre otros:
 El plugin debe seguir pasando el `status` de TOD sin reescribir nombres ni
 semántica.
 
+### Cooldown, alternativas y selección manual
+
+- Si el release consultado está en cooldown, TOD responde
+  `state=UNAVAILABLE`, `playback_state=unavailable`,
+  `reason=stream_bad_swarm`, `release_id=<pedido>` y `versions` con el
+  campo `available` por versión. El plugin **no reescribe** ese estado y
+  **no arranca automáticamente** otra versión: lo anuncia para que Medusa lo
+  muestre.
+- `recommended_release_id` y `recommended_media_source_id` señalan la mejor
+  alternativa disponible para que la interfaz la ofrezca como sugerencia.
+- Hay un `.strm` multiversión (sin `release`) y un `.strm` por versión
+  (`&release=<id>`). Si el cliente pasa `release=` o abre un `.strm` de
+  versión, esa elección se respeta. Sólo se considera inviable si TOD marca
+  `UNAVAILABLE`/`ERROR`, `source=unavailable`, `stream_bad_swarm`,
+  `release_not_found`, `tracker_blocked` o `release_id=null`.
+
 Comportamientos especiales:
 
 - `401`: Medusa reintenta autenticación.

@@ -119,6 +119,14 @@ el estado en vivo junto con la negociación de versiones compatibles:
 }
 ```
 
+Cuando el release pedido está en cooldown, TOD devuelve `state=UNAVAILABLE` y
+`reason=stream_bad_swarm`. El addon **anuncia ese estado tal cual** y ofrece la
+mejor alternativa en `recommended_release_id` /
+`recommended_media_source_id`, pero no la reproduce automáticamente: la
+interfaz de Medusa decide. La selección manual (`?release=` o un `.strm` de
+versión concreta) se respeta; sólo se descarta si el release es definitivamente
+inviable.
+
 Para ítems que no pertenecen a TOD:
 
 ```json
