@@ -447,6 +447,34 @@ public class CatalogoController : ControllerBase
         });
     }
 
+    private static bool ReleaseIsAvailable(JsonElement status, int releaseId)
+    {
+        if (status.ValueKind != JsonValueKind.Object
+            || !status.TryGetProperty("versions", out var versions)
+            || versions.ValueKind != JsonValueKind.Array)
+        {
+            // Sin información de versiones se respeta el release solicitado.
+            return true;
+        }
+
+        foreach (var version in versions.EnumerateArray())
+        {
+            if (version.ValueKind != JsonValueKind.Object
+                || CatalogoProxyClient.ReadInt32(version, "release_id") != releaseId)
+            {
+                continue;
+            }
+
+            if (version.TryGetProperty("available", out var available)
+                && available.ValueKind == JsonValueKind.True)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private (string? RecommendedMediaSourceId, int? RecommendedReleaseId, List<object> Versions) NegotiateVersions(
         Guid itemId,
         int? requestedReleaseId,
@@ -497,7 +525,13 @@ public class CatalogoController : ControllerBase
             candidateSources.Add((ms, msRelId, compatible, is4k, isDv));
         }
 
-        int? todRecommendedRelease = requestedReleaseId;
+        // Si el release pedido no está disponible (por ejemplo en cooldown),
+        // no se ofrece como recomendado: se muestra el que TOD marca como
+        // mejor alternativa para que Medusa lo ofrezca en la interfaz.
+        int? todRecommendedRelease = requestedReleaseId is int requested
+            && ReleaseIsAvailable(status, requested)
+                ? requestedReleaseId
+                : null;
         if (todRecommendedRelease is null
             && status.ValueKind == JsonValueKind.Object
             && status.TryGetProperty("recommended_release_id", out var recProp)
@@ -506,6 +540,7 @@ public class CatalogoController : ControllerBase
         {
             todRecommendedRelease = recVal;
         }
+        todRecommendedRelease ??= requestedReleaseId;
 
         string? recommendedMediaSourceId = null;
         if (todRecommendedRelease is not null && sourceByReleaseId.TryGetValue(todRecommendedRelease.Value, out var matchedMs))

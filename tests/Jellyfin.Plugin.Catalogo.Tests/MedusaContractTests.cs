@@ -221,7 +221,7 @@ public class MedusaContractTests
     }
 
     [Fact]
-    public async Task Status_WhenPinnedReleaseUnavailableAfterSwitch_FallsBackToActiveAlternative()
+    public async Task Status_WhenPinnedReleaseUnavailable_AnnouncesAndOffersAlternatives()
     {
         const string deadPinnedBody = """
             {
@@ -243,33 +243,12 @@ public class MedusaContractTests
               ]
             }
             """;
-        const string activeFallbackBody = """
-            {
-              "key": "movie:tmdb:200085",
-              "release_id": 64604,
-              "stream_generation": 1,
-              "stream_switch_reason": "buffer_stalled",
-              "stream_ready": true,
-              "state": "DOWNLOADING",
-              "playback_state": "ready",
-              "source": "torrent",
-              "progress": 0.35,
-              "speed_bps": 75972137,
-              "recommended_release_id": 64604,
-              "versions": [
-                {"release_id": 64604, "label": "1080p Cast", "available": true, "compatible": true},
-                {"release_id": 64605, "label": "1080p Cast", "available": false, "compatible": true}
-              ]
-            }
-            """;
 
         var path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.strm");
         File.WriteAllText(path, "http://127.0.0.1:8773/play?key=movie%3Atmdb%3A200085&release=64605&download=0\n");
         try
         {
-            var handler = new SequenceHandler(
-                (HttpStatusCode.OK, deadPinnedBody),
-                (HttpStatusCode.OK, activeFallbackBody));
+            var handler = new SequenceHandler((HttpStatusCode.OK, deadPinnedBody));
             var proxy = new CatalogoProxyClient(new HttpClient(handler));
             var item = new Movie
             {
@@ -295,17 +274,18 @@ public class MedusaContractTests
 
             var ok = Assert.IsType<OkObjectResult>(result);
             var json = ToJson(ok.Value);
-            Assert.Equal(64604, json.GetProperty("release_id").GetInt32());
+            // El release pedido sigue siendo el que se anuncia.
+            Assert.Equal(64605, json.GetProperty("release_id").GetInt32());
+            // La alternativa se ofrece como recomendación, sin arrancarla.
             Assert.Equal(64604, json.GetProperty("recommended_release_id").GetInt32());
             var status = json.GetProperty("status");
-            Assert.Equal("DOWNLOADING", status.GetProperty("state").GetString());
-            Assert.True(status.GetProperty("stream_ready").GetBoolean());
-            Assert.Equal(64604, status.GetProperty("release_id").GetInt32());
+            Assert.Equal("UNAVAILABLE", status.GetProperty("state").GetString());
+            Assert.Equal("stream_bad_swarm", status.GetProperty("reason").GetString());
+            Assert.False(status.GetProperty("stream_ready").GetBoolean());
 
-            Assert.Equal(2, handler.Requests.Count);
-            Assert.Contains("release=64605", handler.Requests[0].RequestUri!.ToString());
-            Assert.DoesNotContain("release=", handler.Requests[1].RequestUri!.ToString());
-            Assert.Contains("supports_4k=0", handler.Requests[1].RequestUri!.ToString());
+            var request = Assert.Single(handler.Requests).RequestUri!.ToString();
+            Assert.Contains("release=64605", request);
+            Assert.Contains("supports_4k=0", request);
         }
         finally
         {
@@ -362,71 +342,36 @@ public class MedusaContractTests
     }
 
     [Fact]
-    public async Task Status_WhenFallbackStillPointsToDeadRelease_FollowsRecommendedReadyRelease()
+    public async Task Status_WhenReleaseInCooldown_AnnouncesAndOffersAlternative()
     {
-        const string versions = """
-            "versions": [
-              {"release_id": 17737, "label": "1080p Cast", "available": true, "compatible": true},
-              {"release_id": 17735, "label": "4K Cast", "available": false, "compatible": true}
-            ]
+        const string cooldownBody = """
+            {
+              "key": "movie:tmdb:587",
+              "release_id": 17735,
+              "recommended_release_id": 17737,
+              "stream_generation": 1,
+              "stream_switch_reason": "buffer_stalled",
+              "stream_ready": false,
+              "state": "UNAVAILABLE",
+              "playback_state": "unavailable",
+              "source": "unavailable",
+              "reason": "stream_bad_swarm",
+              "progress": 0.0,
+              "speed_bps": 0,
+              "versions": [
+                {"release_id": 17737, "label": "1080p Cast", "available": true, "compatible": true},
+                {"release_id": 17735, "label": "4K Cast", "available": false, "compatible": true}
+              ]
+            }
             """;
-        var pinnedCold = """
-            {
-              "key": "movie:tmdb:587",
-              "release_id": 17735,
-              "recommended_release_id": 17737,
-              "stream_generation": 1,
-              "stream_switch_reason": "buffer_stalled",
-              "stream_ready": false,
-              "state": "COLD",
-              "playback_state": "idle",
-              "source": "torrent",
-              "reason": "requested_release",
-              "progress": 0.0,
-              "speed_bps": 0,
-            """ + versions + "\n}";
-        var unpinnedStillDead = """
-            {
-              "key": "movie:tmdb:587",
-              "release_id": 17735,
-              "recommended_release_id": 17737,
-              "stream_generation": 1,
-              "stream_switch_reason": "buffer_stalled",
-              "stream_ready": false,
-              "state": "COLD",
-              "playback_state": "idle",
-              "source": "torrent",
-              "reason": "requested_release",
-              "progress": 0.0,
-              "speed_bps": 0,
-            """ + versions + "\n}";
-        var recommendedReady = """
-            {
-              "key": "movie:tmdb:587",
-              "release_id": 17737,
-              "recommended_release_id": 17737,
-              "stream_generation": 1,
-              "stream_switch_reason": "buffer_stalled",
-              "stream_ready": true,
-              "state": "SEEDING",
-              "playback_state": "ready",
-              "source": "local_seed",
-              "reason": "requested_release",
-              "progress": 1.0,
-              "speed_bps": 0,
-            """ + versions + "\n}";
 
         var path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.strm");
-        // El .strm principal no fija versión: la elección la hizo TOD.
         File.WriteAllText(
             path,
             "http://127.0.0.1:8773/play?key=movie%3Atmdb%3A587&download=0\n");
         try
         {
-            var handler = new SequenceHandler(
-                (HttpStatusCode.OK, pinnedCold),
-                (HttpStatusCode.OK, unpinnedStillDead),
-                (HttpStatusCode.OK, recommendedReady));
+            var handler = new SequenceHandler((HttpStatusCode.OK, cooldownBody));
             var proxy = new CatalogoProxyClient(new HttpClient(handler));
             var item = new Movie
             {
@@ -448,17 +393,15 @@ public class MedusaContractTests
 
             var ok = Assert.IsType<OkObjectResult>(result);
             var json = ToJson(ok.Value);
-            Assert.Equal(17737, json.GetProperty("release_id").GetInt32());
+            Assert.Equal(17735, json.GetProperty("release_id").GetInt32());
             Assert.Equal(17737, json.GetProperty("recommended_release_id").GetInt32());
             var status = json.GetProperty("status");
-            Assert.True(status.GetProperty("stream_ready").GetBoolean());
-            Assert.Equal("SEEDING", status.GetProperty("state").GetString());
-            Assert.Equal(17737, status.GetProperty("release_id").GetInt32());
+            Assert.Equal("UNAVAILABLE", status.GetProperty("state").GetString());
+            Assert.Equal("stream_bad_swarm", status.GetProperty("reason").GetString());
+            Assert.False(status.GetProperty("stream_ready").GetBoolean());
 
-            Assert.Equal(3, handler.Requests.Count);
-            Assert.DoesNotContain("release=", handler.Requests[0].RequestUri!.ToString());
-            Assert.DoesNotContain("release=", handler.Requests[1].RequestUri!.ToString());
-            Assert.Contains("release=17737", handler.Requests[2].RequestUri!.ToString());
+            // Una sola consulta: el plugin no sustituye el estado por la alternativa.
+            Assert.Single(handler.Requests);
         }
         finally
         {
@@ -500,7 +443,9 @@ public class MedusaContractTests
             var ok = Assert.IsType<OkObjectResult>(result);
             var json = ToJson(ok.Value);
             Assert.Equal(17735, json.GetProperty("release_id").GetInt32());
-            Assert.Equal(17735, json.GetProperty("recommended_release_id").GetInt32());
+            // Se anuncia el estado elegido y se ofrece la alternativa, sin
+            // sustituir el release ni arrancar la alternativa.
+            Assert.Equal(17737, json.GetProperty("recommended_release_id").GetInt32());
             Assert.False(json.GetProperty("status").GetProperty("stream_ready").GetBoolean());
 
             var request = Assert.Single(handler.Requests).RequestUri!.ToString();
@@ -550,7 +495,7 @@ public class MedusaContractTests
     }
 
     [Fact]
-    public async Task Status_WhenFallbackLookupFails_KeepsOriginalStatus()
+    public async Task Status_WhenReleaseUnavailable_KeepsOriginalStatus()
     {
         const string deadPinnedBody = """
             {
@@ -566,9 +511,7 @@ public class MedusaContractTests
         File.WriteAllText(path, "http://127.0.0.1:8773/play?key=movie%3Atmdb%3A200085&release=64605&download=0\n");
         try
         {
-            var handler = new SequenceHandler(
-                (HttpStatusCode.OK, deadPinnedBody),
-                (HttpStatusCode.NotFound, """{"error":"sin_estado"}"""));
+            var handler = new SequenceHandler((HttpStatusCode.OK, deadPinnedBody));
             var proxy = new CatalogoProxyClient(new HttpClient(handler));
             var item = new Movie { Path = path };
             var library = DispatchProxy.Create<ILibraryManager, LibraryManagerProxy>();
@@ -586,7 +529,7 @@ public class MedusaContractTests
             var ok = Assert.IsType<OkObjectResult>(result);
             var json = ToJson(ok.Value);
             Assert.Equal("UNAVAILABLE", json.GetProperty("status").GetProperty("state").GetString());
-            Assert.Equal(2, handler.Requests.Count);
+            Assert.Single(handler.Requests);
         }
         finally
         {
