@@ -96,13 +96,32 @@ public class CatalogoProxyClient
         int? maxWidth,
         bool? supports4k,
         bool? supportsDv,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool respectPinned = false)
     {
         var status = await GetStatusAsync(
                 key, releaseId, maxWidth, supports4k, supportsDv, cancellationToken)
             .ConfigureAwait(false);
         var effectiveRelease = ReadInt32(status, "release_id") ?? releaseId;
-        if (releaseId is null || !ShouldFallbackFromPinnedStatus(status))
+        // Aunque el cliente no fije versión, TOD puede estar reportando un
+        // release antiguo. También en ese caso hay que valorar el fallback.
+        var candidateRelease = ReadInt32(status, "release_id") ?? releaseId;
+        if (candidateRelease is null)
+        {
+            return (status, effectiveRelease, false);
+        }
+
+        // Una selección manual sólo se sustituye cuando el release es
+        // definitivamente inviable. Un estado COLD/buffer no invalida la
+        // elección del usuario.
+        if (respectPinned)
+        {
+            if (!IsDefinitivelyUnavailable(status))
+            {
+                return (status, effectiveRelease, false);
+            }
+        }
+        else if (!ShouldFallbackFromPinnedStatus(status))
         {
             return (status, effectiveRelease, false);
         }
@@ -162,10 +181,10 @@ public class CatalogoProxyClient
     }
 
     /// <summary>
-    /// Returns whether a status response for a pinned release indicates that
-    /// the release is dead, failed, or was switched away by TOD.
+    /// Comprueba si un release fijado es definitivamente inviable. Un estado
+    /// COLD o buffered no cuenta: el usuario puede haber elegido esa versión.
     /// </summary>
-    public static bool ShouldFallbackFromPinnedStatus(JsonElement status)
+    private static bool IsDefinitivelyUnavailable(JsonElement status)
     {
         if (status.ValueKind != JsonValueKind.Object)
         {
@@ -205,8 +224,17 @@ public class CatalogoProxyClient
             return true;
         }
 
-        if (status.TryGetProperty("release_id", out var relProp)
-            && relProp.ValueKind == JsonValueKind.Null)
+        return status.TryGetProperty("release_id", out var relProp)
+            && relProp.ValueKind == JsonValueKind.Null;
+    }
+
+    /// <summary>
+    /// Returns whether a status response for a pinned release indicates that
+    /// the release is dead, failed, or was switched away by TOD.
+    /// </summary>
+    public static bool ShouldFallbackFromPinnedStatus(JsonElement status)
+    {
+        if (IsDefinitivelyUnavailable(status))
         {
             return true;
         }

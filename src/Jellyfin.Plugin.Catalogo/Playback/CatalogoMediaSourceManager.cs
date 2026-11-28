@@ -398,7 +398,8 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         try
         {
             var (status, effectiveReleaseId, _) = await proxy.GetEffectiveStatusAsync(
-                    key, resolved, null, null, null, cancellationToken)
+                    key, resolved, null, null, null, cancellationToken,
+                    respectPinned: releaseId is not null)
                 .ConfigureAwait(false);
             resolved = effectiveReleaseId ?? ReleaseId(status) ?? resolved;
             complete = IsComplete(status);

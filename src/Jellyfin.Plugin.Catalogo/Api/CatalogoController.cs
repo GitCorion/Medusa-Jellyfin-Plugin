@@ -270,7 +270,8 @@ public class CatalogoController : ControllerBase
                     maxWidth,
                     supports4k,
                     supportsDv,
-                    cancellationToken);
+                    cancellationToken,
+                    respectPinned: mapped.Value.PinnedExplicitly);
             var responseReleaseId = effectiveReleaseId ?? mapped.Value.ReleaseId;
             var (recommendedMediaSourceId, recommendedReleaseId, versions) =
                 NegotiateVersions(
@@ -699,7 +700,7 @@ public class CatalogoController : ControllerBase
         return null;
     }
 
-    private (string Key, int? ReleaseId)? Map(Guid itemId, int? release)
+    private (string Key, int? ReleaseId, bool PinnedExplicitly)? Map(Guid itemId, int? release)
     {
         var item = _libraryManager.GetItemById(itemId);
         if (item?.Path is null)
@@ -713,7 +714,11 @@ public class CatalogoController : ControllerBase
             return null;
         }
 
-        return (key, release ?? releaseId);
+        // Un release viene de una selección manual: parámetro explícito del
+        // cliente o un .strm de versión concreta. En ese caso no debe ser
+        // sustituido por la recomendación automática de TOD mientras siga
+        // siendo reproducible.
+        return (key, release ?? releaseId, release.HasValue || releaseId is not null);
     }
 }
 
