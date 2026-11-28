@@ -2,6 +2,7 @@ using System.Text.Json;
 using Jellyfin.Plugin.Catalogo.Playback;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.MediaInfo;
 using Xunit;
 
 namespace Jellyfin.Plugin.Catalogo.Tests;
@@ -81,5 +82,66 @@ public class PlaybackReadinessTests
         var result = CatalogoMediaSourceManager.HideTextSubtitles(new[] { source });
 
         Assert.Single(Assert.Single(result).MediaStreams);
+    }
+
+    [Fact]
+    public void ApplyLocalPath_SwitchesHttpStrmToLocalFileProtocolWhenFileExists()
+    {
+        var source = new MediaSourceInfo
+        {
+            Path = "http://127.0.0.1:8773/play?key=movie%3Atmdb%3A587&download=0&release=17737",
+            Protocol = MediaProtocol.Http,
+            IsRemote = true,
+            Container = "strm",
+            SupportsDirectPlay = false,
+            SupportsDirectStream = true
+        };
+
+        var applied = CatalogoMediaSourceManager.ApplyLocalPath(
+            source,
+            "/mnt/fichier/Peliculas/Big Fish (2003)/Big Fish (2003).mkv",
+            container: null,
+            fileExists: p => p == "/mnt/fichier/Peliculas/Big Fish (2003)/Big Fish (2003).mkv");
+
+        Assert.True(applied);
+        Assert.Equal("/mnt/fichier/Peliculas/Big Fish (2003)/Big Fish (2003).mkv", source.Path);
+        Assert.Equal(MediaProtocol.File, source.Protocol);
+        Assert.False(source.IsRemote);
+        Assert.True(source.SupportsDirectPlay);
+        Assert.True(source.SupportsDirectStream);
+        Assert.Equal("mkv", source.Container);
+    }
+
+    [Fact]
+    public void ApplyLocalPath_KeepsHttpProxyWhenFileIsMissingOrRelative()
+    {
+        var source = new MediaSourceInfo
+        {
+            Path = "http://127.0.0.1:8773/play?key=movie%3Atmdb%3A587&download=0",
+            Protocol = MediaProtocol.Http,
+            IsRemote = true,
+            Container = "mkv"
+        };
+
+        Assert.False(CatalogoMediaSourceManager.ApplyLocalPath(
+            source, "/mnt/fichier/missing.mkv", fileExists: _ => false));
+        Assert.False(CatalogoMediaSourceManager.ApplyLocalPath(
+            source, "relative/path.mkv", fileExists: _ => true));
+        Assert.Equal(MediaProtocol.Http, source.Protocol);
+        Assert.True(source.IsRemote);
+        Assert.StartsWith("http://127.0.0.1:8773/play", source.Path);
+    }
+
+    [Fact]
+    public void ExtractLocalFromMediaInfo_ReadsLocalPathAndNormalizesContainer()
+    {
+        var info = Json("{\"container\":\"matroska,webm\",\"local_path\":\"/mnt/fichier/Peliculas/Virus (2013)/Virus (2013).mkv\"}");
+        var (localPath, container) = CatalogoMediaSourceManager.ExtractLocalFromMediaInfo(info);
+        Assert.Equal("/mnt/fichier/Peliculas/Virus (2013)/Virus (2013).mkv", localPath);
+        Assert.Equal("mkv", container);
+
+        var torrentInfo = Json("{\"container\":\"matroska,webm\",\"source\":\"release\"}");
+        var (noPath, _) = CatalogoMediaSourceManager.ExtractLocalFromMediaInfo(torrentInfo);
+        Assert.Null(noPath);
     }
 }

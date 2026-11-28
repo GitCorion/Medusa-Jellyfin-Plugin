@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Plugin.Catalogo.Configuration;
@@ -27,7 +28,14 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
     private readonly ILogger<CatalogoMediaSourceManager> _logger;
     private readonly Func<PluginConfiguration?> _configuration;
     private readonly IHttpContextAccessor? _httpContext;
+    private static readonly TimeSpan LocalCacheTtl = TimeSpan.FromSeconds(30);
+    private readonly ConcurrentDictionary<string, CachedLocalMedia> _localCache = new(StringComparer.Ordinal);
     private bool _disposed;
+
+    private readonly record struct CachedLocalMedia(
+        string? LocalPath,
+        string? Container,
+        DateTimeOffset ExpiresAt);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CatalogoMediaSourceManager"/> class.
@@ -62,11 +70,26 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         bool enablePathSubstitution,
         CancellationToken cancellationToken)
     {
-        if (!allowMediaProbe || !IsCatalogoItem(item))
+        if (!IsCatalogoItem(item))
         {
             return await _inner.GetPlaybackMediaSources(
                 item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
                 .ConfigureAwait(false);
+        }
+
+        var nativeMode = IsNativeMode();
+        var compatibility = IsCompatibilityClient();
+        var native = nativeMode && !compatibility;
+
+        if (!allowMediaProbe)
+        {
+            var fastSources = await _inner.GetPlaybackMediaSources(
+                item, user, false, enablePathSubstitution, cancellationToken)
+                .ConfigureAwait(false);
+            await ApplyLocalMediaSourcesAsync(
+                    item, fastSources, null, null, null, native, cancellationToken)
+                .ConfigureAwait(false);
+            return HideTextSubtitles(fastSources);
         }
 
         try
@@ -76,15 +99,12 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
             // Medusa ya prepara antes de pedir PlaybackInfo. Los clientes
             // nativos no, así que en modo nativo también se prepara cuando el
             // ítem ya tiene streams guardados pero el fichero sigue frío.
-            var nativeMode = IsNativeMode();
-            var compatibility = IsCompatibilityClient();
-            var native = nativeMode && !compatibility;
             var prepare = ShouldPrepare(hasVideo, nativeMode, compatibility);
             var waitSeconds = native
                 ? Math.Clamp(
                     _configuration()?.NativePrebufferSeconds ?? 0, 0, 30)
                 : 0;
-            var (info, complete) = await ResolveMediaInfoAsync(
+            var (info, complete, resolvedKey, resolvedReleaseId) = await ResolveMediaInfoAsync(
                     item, prepare, waitSeconds, cancellationToken)
                 .ConfigureAwait(false);
             IReadOnlyList<MediaStream>? mappedStreams = null;
@@ -115,6 +135,9 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
                     item, user, false, enablePathSubstitution, cancellationToken)
                     .ConfigureAwait(false);
                 Decorate(item, sources, info, mappedStreams ?? streams, native);
+                await ApplyLocalMediaSourcesAsync(
+                        item, sources, resolvedKey, resolvedReleaseId, info, native, cancellationToken)
+                    .ConfigureAwait(false);
                 // Con .strm / TOD sobre HTTP, Jellyfin intenta extraer los subtítulos
                 // de texto con ffmpeg leyendo el fichero entero por HTTP: satura el
                 // servidor y bloquea el inicio del vídeo. Se ocultan siempre.
@@ -125,13 +148,17 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         {
             _logger.LogWarning(
                 ex,
-                "Medusa fast start failed for {Item}; using Jellyfin's probe",
+                "Medusa fast start failed for {Item}; using Jellyfin probe",
                 item.Name);
         }
 
-        return await _inner.GetPlaybackMediaSources(
+        var fallbackSources = await _inner.GetPlaybackMediaSources(
             item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
             .ConfigureAwait(false);
+        await ApplyLocalMediaSourcesAsync(
+                item, fallbackSources, null, null, null, native, cancellationToken)
+            .ConfigureAwait(false);
+        return fallbackSources;
     }
 
     /// <inheritdoc />
@@ -188,6 +215,9 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         if (IsCatalogoItem(item) && source != null)
         {
             var native = IsNativeMode() && !IsCompatibilityClient();
+            await ApplyLocalMediaSourcesAsync(
+                    item, new[] { source }, null, null, null, native, cancellationToken)
+                .ConfigureAwait(false);
             FixSourceForCatalogo(source, item, native);
             HideTextSubtitles(new[] { source });
         }
@@ -380,7 +410,7 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         return !string.IsNullOrWhiteSpace(key);
     }
 
-    private async Task<(JsonElement? Info, bool Complete)> ResolveMediaInfoAsync(
+    private async Task<(JsonElement? Info, bool Complete, string? Key, int? ReleaseId)> ResolveMediaInfoAsync(
         BaseItem item,
         bool prepare,
         int waitSeconds,
@@ -390,7 +420,7 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         var (key, releaseId) = StrmResolver.Parse(item.Path);
         if (string.IsNullOrWhiteSpace(key))
         {
-            return (null, true);
+            return (null, true, null, null);
         }
 
         var complete = true;
@@ -435,14 +465,14 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         }
         catch (CatalogoProxyException)
         {
-            return (null, true);
+            return (null, true, key, resolved);
         }
 
         try
         {
             var info = await proxy.GetMediaInfoAsync(key, resolved, cancellationToken)
                 .ConfigureAwait(false);
-            return (info, complete);
+            return (info, complete, key, resolved);
         }
         catch (CatalogoProxyException ex)
         {
@@ -450,7 +480,7 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
                 "Medusa media-info unavailable for {Key}: {Message}",
                 key,
                 ex.Message);
-            return (null, true);
+            return (null, true, key, resolved);
         }
     }
 
@@ -707,17 +737,148 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         HideTextSubtitles(new[] { source });
     }
 
+    private async Task ApplyLocalMediaSourcesAsync(
+        BaseItem item,
+        IReadOnlyList<MediaSourceInfo>? sources,
+        string? prefetchedKey,
+        int? prefetchedReleaseId,
+        JsonElement? prefetchedInfo,
+        bool native,
+        CancellationToken cancellationToken)
+    {
+        if (sources is null || sources.Count == 0)
+        {
+            return;
+        }
+
+        var (itemKey, itemReleaseId) = StrmResolver.Parse(item.Path);
+        CatalogoProxyClient? proxy = null;
+
+        foreach (var source in sources)
+        {
+            var (srcKey, srcReleaseId) = StrmResolver.ParseUrl(source.Path);
+            if (string.IsNullOrWhiteSpace(srcKey))
+            {
+                srcKey = itemKey;
+                srcReleaseId ??= itemReleaseId;
+            }
+            if (string.IsNullOrWhiteSpace(srcKey))
+            {
+                continue;
+            }
+
+            string? localPath = null;
+            string? container = null;
+            var cacheKey = $"{srcKey}|{srcReleaseId?.ToString() ?? string.Empty}";
+            var now = DateTimeOffset.UtcNow;
+
+            if (prefetchedInfo is not null
+                && string.Equals(srcKey, prefetchedKey, StringComparison.Ordinal)
+                && (srcReleaseId == prefetchedReleaseId
+                    || (srcReleaseId is null && itemReleaseId is null)))
+            {
+                (localPath, container) = ExtractLocalFromMediaInfo(prefetchedInfo.Value);
+                _localCache[cacheKey] = new CachedLocalMedia(localPath, container, now.Add(LocalCacheTtl));
+            }
+            else if (_localCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAt > now)
+            {
+                localPath = cached.LocalPath;
+                container = cached.Container;
+            }
+            else
+            {
+                try
+                {
+                    proxy ??= _services.GetRequiredService<CatalogoProxyClient>();
+                    var info = await proxy.GetMediaInfoAsync(srcKey, srcReleaseId, cancellationToken)
+                        .ConfigureAwait(false);
+                    (localPath, container) = ExtractLocalFromMediaInfo(info);
+                    _localCache[cacheKey] = new CachedLocalMedia(localPath, container, now.Add(LocalCacheTtl));
+                }
+                catch (Exception ex) when (ex is CatalogoProxyException or HttpRequestException or OperationCanceledException)
+                {
+                    _logger.LogDebug("Medusa local lookup skipped for {Key}: {Message}", srcKey, ex.Message);
+                }
+            }
+
+            if (ApplyLocalPath(source, localPath, container))
+            {
+                FixSourceForCatalogo(source, item, native, container);
+            }
+        }
+    }
+
+    public static (string? LocalPath, string? Container) ExtractLocalFromMediaInfo(JsonElement info)
+    {
+        if (info.ValueKind != JsonValueKind.Object)
+        {
+            return (null, null);
+        }
+
+        string? localPath = null;
+        if (info.TryGetProperty("local_path", out var pathProp)
+            && pathProp.ValueKind == JsonValueKind.String)
+        {
+            localPath = pathProp.GetString();
+        }
+
+        return (string.IsNullOrWhiteSpace(localPath) ? null : localPath, CatalogoMediaStreams.Container(info));
+    }
+
+    /// <summary>
+    /// Switches a MediaSourceInfo from the TOD HTTP proxy URL to the complete
+    /// local file on disk so Jellyfin streams directly without proxying bytes.
+    /// </summary>
+    public static bool ApplyLocalPath(
+        MediaSourceInfo source,
+        string? localPath,
+        string? container = null,
+        Func<string, bool>? fileExists = null)
+    {
+        if (source is null
+            || string.IsNullOrWhiteSpace(localPath)
+            || !Path.IsPathRooted(localPath))
+        {
+            return false;
+        }
+
+        var exists = fileExists ?? File.Exists;
+        if (!exists(localPath))
+        {
+            return false;
+        }
+
+        source.Path = localPath;
+        source.Protocol = MediaProtocol.File;
+        source.IsRemote = false;
+        source.SupportsDirectPlay = true;
+        source.SupportsDirectStream = true;
+
+        if (!string.IsNullOrWhiteSpace(container))
+        {
+            source.Container = container;
+        }
+        else if (string.Equals(source.Container, "strm", StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrWhiteSpace(source.Container))
+        {
+            var ext = Path.GetExtension(localPath).TrimStart(Convert.ToChar(46)).ToLowerInvariant();
+            source.Container = string.IsNullOrWhiteSpace(ext) ? "mkv" : ext;
+        }
+
+        return true;
+    }
+
     private static void FixSourceForCatalogo(
         MediaSourceInfo source,
         BaseItem item,
         bool native,
         string? container = null)
     {
-        if (native)
+        if (native && source.Protocol != MediaProtocol.File)
         {
             // El Path del .strm apunta a TOD en loopback (o a un host de
             // Docker). Un cliente nativo no puede abrirlo; forzamos el
-            // proxy de Jellyfin. Medusa no entra aquí.
+            // proxy de Jellyfin. Medusa y los ficheros locales no entran aquí.
             source.SupportsDirectPlay = false;
             source.SupportsDirectStream = true;
         }

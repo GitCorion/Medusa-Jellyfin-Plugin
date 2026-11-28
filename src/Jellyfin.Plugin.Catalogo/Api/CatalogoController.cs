@@ -499,11 +499,19 @@ public class CatalogoController : ControllerBase
         foreach (var ms in jellyfinSources)
         {
             int? msRelId = null;
-            if (!string.IsNullOrWhiteSpace(ms.Path))
+            var candidatePath = ms.Path;
+            if ((string.IsNullOrWhiteSpace(candidatePath)
+                    || (!candidatePath.EndsWith(".strm", StringComparison.OrdinalIgnoreCase)
+                        && !candidatePath.Contains("?", StringComparison.Ordinal)))
+                && Guid.TryParse(ms.Id, out var msGuid))
             {
-                var (_, parsedRel) = ms.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase)
-                    ? StrmResolver.Parse(ms.Path)
-                    : StrmResolver.ParseUrl(ms.Path);
+                candidatePath = _libraryManager.GetItemById(msGuid)?.Path ?? candidatePath;
+            }
+            if (!string.IsNullOrWhiteSpace(candidatePath))
+            {
+                var (_, parsedRel) = candidatePath.EndsWith(".strm", StringComparison.OrdinalIgnoreCase)
+                    ? StrmResolver.Parse(candidatePath)
+                    : StrmResolver.ParseUrl(candidatePath);
                 msRelId = parsedRel;
                 if (parsedRel is not null && !sourceByReleaseId.ContainsKey(parsedRel.Value))
                 {
