@@ -9,6 +9,14 @@
     "imageUrl": "https://raw.githubusercontent.com/GitCorion/Medusa-Jellyfin-Plugin/main/assets/medusa-wordmark.png",
     "versions": [
       {
+        "version": "1.2.0.12",
+        "changelog": "Release 1.2.0.12.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/GitCorion/Medusa-Jellyfin-Plugin/releases/download/v1.2.0.12/medusa_1.2.0.12.zip",
+        "checksum": "db26b11b703ab8a978b8f03db39c998c",
+        "timestamp": "2026-11-29T11:52:48Z"
+      },
+      {
         "version": "1.2.0.11",
         "changelog": "Release 1.2.0.11.",
         "targetAbi": "12.4.0.0",
