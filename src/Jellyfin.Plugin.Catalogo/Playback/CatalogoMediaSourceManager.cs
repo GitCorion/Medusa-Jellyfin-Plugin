@@ -72,9 +72,10 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
     {
         if (!IsCatalogoItem(item))
         {
-            return await _inner.GetPlaybackMediaSources(
+            var nonCatalogo = await _inner.GetPlaybackMediaSources(
                 item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
                 .ConfigureAwait(false);
+            return IsStrmItem(item) ? NormalizeStrmSources(nonCatalogo) : nonCatalogo;
         }
 
         var nativeMode = IsNativeMode();
@@ -158,7 +159,7 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         await ApplyLocalMediaSourcesAsync(
                 item, fallbackSources, null, null, null, native, cancellationToken)
             .ConfigureAwait(false);
-        return fallbackSources;
+        return HideTextSubtitles(fallbackSources);
     }
 
     /// <inheritdoc />
@@ -189,14 +190,21 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         User user)
     {
         var sources = _inner.GetStaticMediaSources(item, enablePathSubstitution, user);
-        if (IsCatalogoItem(item) && sources != null)
+        if (sources != null)
         {
-            var native = IsNativeMode() && !IsCompatibilityClient();
-            foreach (var source in sources)
+            if (IsCatalogoItem(item))
             {
-                FixSourceForCatalogo(source, item, native);
+                var native = IsNativeMode() && !IsCompatibilityClient();
+                foreach (var source in sources)
+                {
+                    FixSourceForCatalogo(source, item, native);
+                }
+                HideTextSubtitles(sources);
             }
-            HideTextSubtitles(sources);
+            else if (IsStrmItem(item))
+            {
+                NormalizeStrmSources(sources);
+            }
         }
         return sources;
     }
@@ -212,14 +220,21 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         var source = await _inner.GetMediaSource(
             item, mediaSourceId, liveStreamId, enablePathSubstitution, cancellationToken)
             .ConfigureAwait(false);
-        if (IsCatalogoItem(item) && source != null)
+        if (source != null)
         {
-            var native = IsNativeMode() && !IsCompatibilityClient();
-            await ApplyLocalMediaSourcesAsync(
-                    item, new[] { source }, null, null, null, native, cancellationToken)
-                .ConfigureAwait(false);
-            FixSourceForCatalogo(source, item, native);
-            HideTextSubtitles(new[] { source });
+            if (IsCatalogoItem(item))
+            {
+                var native = IsNativeMode() && !IsCompatibilityClient();
+                await ApplyLocalMediaSourcesAsync(
+                        item, new[] { source }, null, null, null, native, cancellationToken)
+                    .ConfigureAwait(false);
+                FixSourceForCatalogo(source, item, native);
+                HideTextSubtitles(new[] { source });
+            }
+            else if (IsStrmItem(item))
+            {
+                NormalizeMediaSource(source);
+            }
         }
         return source;
     }
@@ -398,6 +413,14 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
                 "Client=Medusa",
                 StringComparison.OrdinalIgnoreCase) == true;
     }
+
+    public static bool IsStrmItem(BaseItem? item)
+        => item is not null && IsStrmPathOrContainer(item.Path, item.Container, item.IsShortcut);
+
+    public static bool IsStrmPathOrContainer(string? path, string? container, bool isShortcut)
+        => isShortcut
+            || path?.EndsWith(".strm", StringComparison.OrdinalIgnoreCase) == true
+            || string.Equals(container, "strm", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsCatalogoItem(BaseItem? item)
     {
@@ -718,6 +741,16 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
             }
         }
 
+        return sources;
+    }
+
+    public static IReadOnlyList<MediaSourceInfo> NormalizeStrmSources(
+        IReadOnlyList<MediaSourceInfo> sources)
+    {
+        foreach (var source in sources)
+        {
+            NormalizeMediaSource(source);
+        }
         return sources;
     }
 

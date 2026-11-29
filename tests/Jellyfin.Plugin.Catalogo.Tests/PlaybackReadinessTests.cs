@@ -144,4 +144,37 @@ public class PlaybackReadinessTests
         var (noPath, _) = CatalogoMediaSourceManager.ExtractLocalFromMediaInfo(torrentInfo);
         Assert.Null(noPath);
     }
+
+    [Fact]
+    public void NormalizeStrmSources_FixesContainerAndStripsEmbeddedSubtitlesPreservingExternal()
+    {
+        var source = new MediaSourceInfo
+        {
+            Path = "http://127.0.0.1:8774/play?asset=123",
+            Protocol = MediaProtocol.Http,
+            Container = "strm",
+            MediaStreams = new List<MediaStream>
+            {
+                new() { Index = 0, Type = MediaStreamType.Video, Codec = "h264" },
+                new() { Index = 1, Type = MediaStreamType.Audio, Codec = "eac3" },
+                new() { Index = 2, Type = MediaStreamType.Subtitle, Codec = "subrip", IsExternal = false },
+                new() { Index = 3, Type = MediaStreamType.Subtitle, Codec = "subrip", IsExternal = true }
+            }
+        };
+
+        CatalogoMediaSourceManager.NormalizeStrmSources(new[] { source });
+
+        Assert.Equal("mkv", source.Container);
+        Assert.Equal(3, source.MediaStreams.Count);
+        Assert.DoesNotContain(source.MediaStreams, s => s.Type == MediaStreamType.Subtitle && !s.IsExternal);
+        Assert.Contains(source.MediaStreams, s => s.Type == MediaStreamType.Subtitle && s.IsExternal);
+    }
+
+    [Theory]
+    [InlineData("/mnt/stream/movies/Titanic (1997).strm", null, false, true)]
+    [InlineData("/mnt/catalogo/movies/Virus.mkv", "strm", false, true)]
+    [InlineData("/mnt/catalogo/movies/Virus.mkv", "mkv", true, true)]
+    [InlineData("/mnt/fichier/Peliculas/Virus.mkv", "mkv", false, false)]
+    public void IsStrmPathOrContainer_IdentifiesStrmItems(string? path, string? container, bool isShortcut, bool expected)
+        => Assert.Equal(expected, CatalogoMediaSourceManager.IsStrmPathOrContainer(path, container, isShortcut));
 }
