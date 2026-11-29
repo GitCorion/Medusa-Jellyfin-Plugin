@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Jellyfin.Plugin.Catalogo.Playback;
 using Jellyfin.Plugin.Catalogo.Services;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -253,8 +254,16 @@ public class CatalogoController : ControllerBase
         CancellationToken cancellationToken = default,
         [FromQuery] int? maxWidth = null,
         [FromQuery] bool? supports4k = null,
-        [FromQuery] bool? supportsDv = null)
+        [FromQuery] bool? supportsDv = null,
+        [FromQuery] string? device = null)
     {
+        var capabilities = DeviceCapabilities.Parse(device);
+        // Los parámetros legacy siguen mandando: un cliente antiguo no envía
+        // device y un cliente nuevo no necesita repetir los campos compartidos.
+        var effectiveMaxWidth = maxWidth ?? capabilities?.MaxWidth;
+        var effectiveSupports4k = supports4k ?? capabilities?.Supports4k;
+        var effectiveSupportsDv = supportsDv ?? capabilities?.SupportsDv;
+
         var mapped = Map(itemId, release);
         if (mapped is null)
         {
@@ -267,13 +276,14 @@ public class CatalogoController : ControllerBase
                 await _proxy.GetEffectiveStatusAsync(
                     mapped.Value.Key,
                     mapped.Value.ReleaseId,
-                    maxWidth,
-                    supports4k,
-                    supportsDv,
+                    effectiveMaxWidth,
+                    effectiveSupports4k,
+                    effectiveSupportsDv,
                     cancellationToken,
-                    respectPinned: mapped.Value.PinnedExplicitly);
+                    respectPinned: mapped.Value.PinnedExplicitly,
+                    device: capabilities);
             var responseReleaseId = effectiveReleaseId ?? mapped.Value.ReleaseId;
-            var (recommendedMediaSourceId, recommendedReleaseId, versions) =
+            var (recommendedMediaSourceId, recommendedReleaseId, versions, mediaSourceVersions) =
                 NegotiateVersions(
                     itemId,
                     // TOD puede redirigir un release fijado sin marcarlo como
@@ -281,9 +291,9 @@ public class CatalogoController : ControllerBase
                     // con el release activo evita recomendar el viejo.
                     responseReleaseId,
                     status,
-                    maxWidth,
-                    supports4k,
-                    supportsDv);
+                    effectiveMaxWidth,
+                    effectiveSupports4k,
+                    effectiveSupportsDv);
             return Ok(new
             {
                 is_catalog = true,
@@ -293,7 +303,8 @@ public class CatalogoController : ControllerBase
                 status,
                 recommended_media_source_id = recommendedMediaSourceId,
                 recommended_release_id = recommendedReleaseId,
-                versions
+                versions,
+                media_source_versions = mediaSourceVersions
             });
         }
         catch (CatalogoProxyException ex)
@@ -323,8 +334,14 @@ public class CatalogoController : ControllerBase
         CancellationToken cancellationToken = default,
         [FromQuery] int? maxWidth = null,
         [FromQuery] bool? supports4k = null,
-        [FromQuery] bool? supportsDv = null)
+        [FromQuery] bool? supportsDv = null,
+        [FromQuery] string? device = null)
     {
+        var capabilities = DeviceCapabilities.Parse(device);
+        var effectiveMaxWidth = maxWidth ?? capabilities?.MaxWidth;
+        var effectiveSupports4k = supports4k ?? capabilities?.Supports4k;
+        var effectiveSupportsDv = supportsDv ?? capabilities?.SupportsDv;
+
         var mapped = Map(itemId, release);
         if (mapped is null)
         {
@@ -341,10 +358,11 @@ public class CatalogoController : ControllerBase
                 mapped.Value.Key,
                 mapped.Value.ReleaseId,
                 runtime,
-                maxWidth,
-                supports4k,
-                supportsDv,
-                cancellationToken);
+                effectiveMaxWidth,
+                effectiveSupports4k,
+                effectiveSupportsDv,
+                cancellationToken,
+                capabilities);
             var responseReleaseId = CatalogoProxyClient.ReadInt32(prepared, "release_id")
                 ?? mapped.Value.ReleaseId;
             return StatusCode(
@@ -475,7 +493,7 @@ public class CatalogoController : ControllerBase
         return false;
     }
 
-    private (string? RecommendedMediaSourceId, int? RecommendedReleaseId, List<object> Versions) NegotiateVersions(
+    private (string? RecommendedMediaSourceId, int? RecommendedReleaseId, List<object> Versions, List<object> MediaSourceVersions) NegotiateVersions(
         Guid itemId,
         int? requestedReleaseId,
         JsonElement status,
@@ -495,28 +513,24 @@ public class CatalogoController : ControllerBase
         }
 
         var sourceByReleaseId = new Dictionary<int, MediaSourceInfo>();
+        var mediaSourceVersions = new List<object>();
         var candidateSources = new List<(MediaSourceInfo Source, int? ReleaseId, bool Compatible, bool Is4k, bool IsDv)>();
         foreach (var ms in jellyfinSources)
         {
-            int? msRelId = null;
-            var candidatePath = ms.Path;
-            if ((string.IsNullOrWhiteSpace(candidatePath)
-                    || (!candidatePath.EndsWith(".strm", StringComparison.OrdinalIgnoreCase)
-                        && !candidatePath.Contains("?", StringComparison.Ordinal)))
-                && Guid.TryParse(ms.Id, out var msGuid))
+            var msRelId = ResolveSourceReleaseId(ms);
+            if (msRelId is not null)
             {
-                candidatePath = _libraryManager.GetItemById(msGuid)?.Path ?? candidatePath;
-            }
-            if (!string.IsNullOrWhiteSpace(candidatePath))
-            {
-                var (_, parsedRel) = candidatePath.EndsWith(".strm", StringComparison.OrdinalIgnoreCase)
-                    ? StrmResolver.Parse(candidatePath)
-                    : StrmResolver.ParseUrl(candidatePath);
-                msRelId = parsedRel;
-                if (parsedRel is not null && !sourceByReleaseId.ContainsKey(parsedRel.Value))
+                if (!sourceByReleaseId.ContainsKey(msRelId.Value))
                 {
-                    sourceByReleaseId[parsedRel.Value] = ms;
+                    sourceByReleaseId[msRelId.Value] = ms;
                 }
+                // Medusa identifica la versión por MediaSource.Id, aunque
+                // ApplyLocalPath ya haya reescrito Path a un fichero local.
+                mediaSourceVersions.Add(new
+                {
+                    media_source_id = ms.Id,
+                    release_id = msRelId.Value
+                });
             }
 
             var nameLower = (ms.Name ?? string.Empty).ToLowerInvariant();
@@ -533,22 +547,38 @@ public class CatalogoController : ControllerBase
             candidateSources.Add((ms, msRelId, compatible, is4k, isDv));
         }
 
+        // selection.matched_release_id es la fuente principal cuando TOD ya
+        // ha resuelto la negociación con las capacidades del dispositivo. El
+        // status se reenvía sin tocar; aquí sólo se lee para recomendar.
+        int? selectedReleaseId = null;
+        if (status.ValueKind == JsonValueKind.Object
+            && status.TryGetProperty("selection", out var selection)
+            && selection.ValueKind == JsonValueKind.Object)
+        {
+            selectedReleaseId = CatalogoProxyClient.ReadInt32(selection, "matched_release_id");
+        }
+        var hasSelectedRelease = selectedReleaseId is not null;
+
         // Si el release pedido no está disponible (por ejemplo en cooldown),
         // no se ofrece como recomendado: se muestra el que TOD marca como
         // mejor alternativa para que Medusa lo ofrezca en la interfaz.
-        int? todRecommendedRelease = requestedReleaseId is int requested
-            && ReleaseIsAvailable(status, requested)
-                ? requestedReleaseId
-                : null;
-        if (todRecommendedRelease is null
-            && status.ValueKind == JsonValueKind.Object
-            && status.TryGetProperty("recommended_release_id", out var recProp)
-            && recProp.ValueKind == JsonValueKind.Number
-            && recProp.TryGetInt32(out var recVal))
+        int? todRecommendedRelease = selectedReleaseId;
+        if (todRecommendedRelease is null)
         {
-            todRecommendedRelease = recVal;
+            todRecommendedRelease = requestedReleaseId is int requested
+                && ReleaseIsAvailable(status, requested)
+                    ? requestedReleaseId
+                    : null;
+            if (todRecommendedRelease is null
+                && status.ValueKind == JsonValueKind.Object
+                && status.TryGetProperty("recommended_release_id", out var recProp)
+                && recProp.ValueKind == JsonValueKind.Number
+                && recProp.TryGetInt32(out var recVal))
+            {
+                todRecommendedRelease = recVal;
+            }
+            todRecommendedRelease ??= requestedReleaseId;
         }
-        todRecommendedRelease ??= requestedReleaseId;
 
         string? recommendedMediaSourceId = null;
         if (todRecommendedRelease is not null && sourceByReleaseId.TryGetValue(todRecommendedRelease.Value, out var matchedMs))
@@ -595,8 +625,12 @@ public class CatalogoController : ControllerBase
                 recommendedMediaSourceId = byLabel.Source.Id;
                 todRecommendedRelease ??= byLabel.ReleaseId;
             }
-            else
+            else if (!hasSelectedRelease)
             {
+                // Sin selección de TOD se mantiene la heurística histórica.
+                // Con selección, un candidato genérico podría contradecir el
+                // release elegido por el dispositivo.
+
                 var compatibleCandidates = candidateSources.Where(c => c.Compatible).ToList();
                 var chosen = supports4k == true
                     ? (compatibleCandidates.FirstOrDefault(c => c.Is4k).Source
@@ -631,6 +665,12 @@ public class CatalogoController : ControllerBase
                 var compatible = v.TryGetProperty("compatible", out var cProp) && cProp.ValueKind != JsonValueKind.False;
                 var available = v.TryGetProperty("available", out var aProp) && aProp.ValueKind == JsonValueKind.True;
                 var isDv = v.TryGetProperty("dolby_vision", out var dProp) && dProp.ValueKind == JsonValueKind.True;
+                // Campo aditivo de TOD: ausente en respuestas antiguas.
+                double? matchScore = v.TryGetProperty("match_score", out var scoreProp)
+                    && scoreProp.ValueKind == JsonValueKind.Number
+                    && scoreProp.TryGetDouble(out var score)
+                        ? score
+                        : null;
                 MediaSourceInfo? msMatch = null;
                 if (relId is not null && sourceByReleaseId.TryGetValue(relId.Value, out var exact))
                 {
@@ -661,6 +701,7 @@ public class CatalogoController : ControllerBase
                     dolby_vision = isDv,
                     available,
                     compatible,
+                    match_score = matchScore,
                     recommended = isRec
                 });
             }
@@ -684,12 +725,50 @@ public class CatalogoController : ControllerBase
                     dolby_vision = c.IsDv,
                     available = true,
                     compatible = c.Compatible,
+                    match_score = (double?)null,
                     recommended = recommendedMediaSourceId == c.Source.Id
                 });
             }
         }
 
-        return (recommendedMediaSourceId, todRecommendedRelease, merged);
+        return (recommendedMediaSourceId, todRecommendedRelease, merged, mediaSourceVersions);
+    }
+
+    /// <summary>
+    /// Resolves the release of a Jellyfin media source. The cache populated by
+    /// <see cref="CatalogoMediaSourceManager.ApplyLocalPath"/> wins because
+    /// that rewrite removes <c>?release=</c> from <see cref="MediaSourceInfo.Path"/>.
+    /// </summary>
+    private int? ResolveSourceReleaseId(MediaSourceInfo source)
+    {
+        var remembered = CatalogoMediaSourceManager.ReleaseOf(source);
+        if (remembered is not null)
+        {
+            return remembered;
+        }
+
+        var candidatePath = source.Path;
+        if ((string.IsNullOrWhiteSpace(candidatePath)
+                || (!candidatePath.EndsWith(".strm", StringComparison.OrdinalIgnoreCase)
+                    && !candidatePath.Contains("?", StringComparison.Ordinal)))
+            && Guid.TryParse(source.Id, out var sourceGuid))
+        {
+            candidatePath = _libraryManager.GetItemById(sourceGuid)?.Path ?? candidatePath;
+        }
+
+        if (string.IsNullOrWhiteSpace(candidatePath))
+        {
+            return null;
+        }
+
+        var (_, releaseId) = candidatePath.EndsWith(".strm", StringComparison.OrdinalIgnoreCase)
+            ? StrmResolver.Parse(candidatePath)
+            : StrmResolver.ParseUrl(candidatePath);
+        if (releaseId is not null)
+        {
+            CatalogoMediaSourceManager.RememberRelease(source, releaseId);
+        }
+        return releaseId;
     }
 
     private Guid? CurrentUserId()

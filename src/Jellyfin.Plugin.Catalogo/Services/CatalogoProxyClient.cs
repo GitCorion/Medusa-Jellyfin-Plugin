@@ -73,14 +73,15 @@ public class CatalogoProxyClient
         int? maxWidth,
         bool? supports4k,
         bool? supportsDv,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DeviceCapabilities? device = null)
     {
         var url = $"{BaseUrl}/status?key={Uri.EscapeDataString(key)}";
         if (releaseId is not null)
         {
             url += $"&release={releaseId.Value}";
         }
-        url = AppendCapabilities(url, maxWidth, supports4k, supportsDv);
+        url = AppendCapabilities(url, maxWidth, supports4k, supportsDv, device);
 
         return SendAsync(HttpMethod.Get, url, cancellationToken);
     }
@@ -99,10 +100,11 @@ public class CatalogoProxyClient
         bool? supports4k,
         bool? supportsDv,
         CancellationToken cancellationToken,
-        bool respectPinned = false)
+        bool respectPinned = false,
+        DeviceCapabilities? device = null)
     {
         var status = await GetStatusAsync(
-                key, releaseId, maxWidth, supports4k, supportsDv, cancellationToken)
+                key, releaseId, maxWidth, supports4k, supportsDv, cancellationToken, device)
             .ConfigureAwait(false);
         var effectiveRelease = ReadInt32(status, "release_id") ?? releaseId;
         return (status, effectiveRelease, false);
@@ -155,7 +157,8 @@ public class CatalogoProxyClient
         int? maxWidth,
         bool? supports4k,
         bool? supportsDv,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DeviceCapabilities? device = null)
     {
         var url = $"{BaseUrl}/prepare?key={Uri.EscapeDataString(key)}";
         if (releaseId is not null)
@@ -166,7 +169,7 @@ public class CatalogoProxyClient
         {
             url += $"&runtime={runtimeSeconds.Value}";
         }
-        url = AppendCapabilities(url, maxWidth, supports4k, supportsDv);
+        url = AppendCapabilities(url, maxWidth, supports4k, supportsDv, device);
 
         return SendAsync(
             HttpMethod.Post, url, cancellationToken, PrepareTimeoutSeconds);
@@ -176,7 +179,8 @@ public class CatalogoProxyClient
         string url,
         int? maxWidth,
         bool? supports4k,
-        bool? supportsDv)
+        bool? supportsDv,
+        DeviceCapabilities? device = null)
     {
         if (maxWidth is > 0)
         {
@@ -189,6 +193,12 @@ public class CatalogoProxyClient
         if (supportsDv is not null)
         {
             url += $"&supports_dv={(supportsDv.Value ? 1 : 0)}";
+        }
+        // Campos nuevos (aditivos): los clientes antiguos no envían device y
+        // TOD sigue recibiendo sólo los parámetros legacy de arriba.
+        if (device is not null)
+        {
+            url += $"&device={Uri.EscapeDataString(device.ToJson())}";
         }
         return url;
     }

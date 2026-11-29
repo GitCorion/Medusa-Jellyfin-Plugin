@@ -30,6 +30,10 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
     private readonly IHttpContextAccessor? _httpContext;
     private static readonly TimeSpan LocalCacheTtl = TimeSpan.FromSeconds(30);
     private readonly ConcurrentDictionary<string, CachedLocalMedia> _localCache = new(StringComparer.Ordinal);
+    // ApplyLocalPath sustituye Path por la ruta local y borra el ?release=.
+    // Guardamos el release por MediaSource.Id antes de esa reescritura para
+    // que /Medusa/Status pueda seguir identificando la versión elegida.
+    private static readonly ConcurrentDictionary<string, int> ReleaseByMediaSourceId = new(StringComparer.Ordinal);
     private bool _disposed;
 
     private readonly record struct CachedLocalMedia(
@@ -869,6 +873,7 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
                 }
             }
 
+            RememberRelease(source, srcReleaseId);
             if (ApplyLocalPath(source, localPath, container))
             {
                 FixSourceForCatalogo(source, item, native, container);
@@ -893,6 +898,48 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         return (string.IsNullOrWhiteSpace(localPath) ? null : localPath, CatalogoMediaStreams.Container(info));
     }
 
+    private static int? ReadRelease(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        var (_, releaseId) = path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase)
+            ? StrmResolver.Parse(path)
+            : StrmResolver.ParseUrl(path);
+        return releaseId;
+    }
+
+    /// <summary>
+    /// Associates a release id with a media source before its path is
+    /// replaced by a local path. Safe to call repeatedly.
+    /// </summary>
+    /// <param name="source">Jellyfin media source.</param>
+    /// <param name="releaseId">Release parsed from the .strm / play URL.</param>
+    public static void RememberRelease(MediaSourceInfo? source, int? releaseId)
+    {
+        if (source is null || string.IsNullOrWhiteSpace(source.Id) || releaseId is null)
+        {
+            return;
+        }
+
+        ReleaseByMediaSourceId[source.Id] = releaseId.Value;
+    }
+
+    /// <summary>
+    /// Gets the release remembered for a media source whose path may already
+    /// have been rewritten to a local file.
+    /// </summary>
+    /// <param name="source">Jellyfin media source.</param>
+    /// <returns>The release id, when known.</returns>
+    public static int? ReleaseOf(MediaSourceInfo? source)
+        => source is not null
+            && !string.IsNullOrWhiteSpace(source.Id)
+            && ReleaseByMediaSourceId.TryGetValue(source.Id, out var releaseId)
+                ? releaseId
+                : null;
+
     /// <summary>
     /// Switches a MediaSourceInfo from the TOD HTTP proxy URL to the complete
     /// local file on disk so Jellyfin streams directly without proxying bytes.
@@ -903,8 +950,13 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         string? container = null,
         Func<string, bool>? fileExists = null)
     {
-        if (source is null
-            || string.IsNullOrWhiteSpace(localPath)
+        if (source is null)
+        {
+            return false;
+        }
+
+        RememberRelease(source, ReadRelease(source.Path));
+        if (string.IsNullOrWhiteSpace(localPath)
             || !Path.IsPathRooted(localPath))
         {
             return false;

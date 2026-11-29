@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using Jellyfin.Plugin.Catalogo.Services;
 using Xunit;
 
@@ -91,6 +92,85 @@ public class CatalogoProxyClientTests
         Assert.Contains(
             "session=medusa%3Adevice-1",
             handler.Request.RequestUri!.ToString());
+    }
+
+    [Fact]
+    public async Task Status_ForwardsDeviceJsonAndKeepsLegacyParams()
+    {
+        const string json = """
+            {"max_width":1920,"video_codecs":["h264","hevc"],"supports_4k":false,"supports_dv":false,"supports_hdr10":false,"audio_codecs":["aac","ac3"],"audio_passthrough":"off","preferred_audio":["castellano"],"max_bitrate_bps":120000000}
+            """;
+        var handler = new CapturingHandler();
+        var client = new CatalogoProxyClient(new HttpClient(handler));
+        var device = Assert.IsType<DeviceCapabilities>(DeviceCapabilities.Parse(json));
+
+        await client.GetStatusAsync(
+            "movie:tmdb:1", 109, 1920, false, false, CancellationToken.None, device);
+
+        var url = handler.Request!.RequestUri!.ToString();
+        Assert.Contains("/status?key=movie%3Atmdb%3A1", url);
+        Assert.Contains("&release=109", url);
+        Assert.Contains("&max_width=1920", url);
+        Assert.Contains("&supports_4k=0", url);
+        Assert.Contains("&supports_dv=0", url);
+        var forwarded = DeviceFromUrl(url);
+        Assert.Equal(1920, forwarded.GetProperty("max_width").GetInt32());
+        Assert.Equal("h264", forwarded.GetProperty("video_codecs")[0].GetString());
+        Assert.Equal("off", forwarded.GetProperty("audio_passthrough").GetString());
+        Assert.Equal(120000000, forwarded.GetProperty("max_bitrate_bps").GetInt64());
+    }
+
+    [Fact]
+    public async Task Prepare_ForwardsDeviceJsonAndKeepsLegacyParams()
+    {
+        const string json = """{"max_width":3840,"supports_4k":true,"supports_dv":true}""";
+        var handler = new CapturingHandler();
+        var client = new CatalogoProxyClient(new HttpClient(handler));
+        var device = Assert.IsType<DeviceCapabilities>(DeviceCapabilities.Parse(json));
+
+        await client.PrepareAsync(
+            "movie:tmdb:1", 109, 3224, 3840, true, true, CancellationToken.None, device);
+
+        var url = handler.Request!.RequestUri!.ToString();
+        Assert.Contains("/prepare?key=movie%3Atmdb%3A1", url);
+        Assert.Contains("&release=109", url);
+        Assert.Contains("&runtime=3224", url);
+        Assert.Contains("&max_width=3840", url);
+        Assert.Contains("&supports_4k=1", url);
+        Assert.Contains("&supports_dv=1", url);
+        var forwarded = DeviceFromUrl(url);
+        Assert.True(forwarded.GetProperty("supports_4k").GetBoolean());
+        Assert.True(forwarded.GetProperty("supports_dv").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Status_WithoutDevice_KeepsLegacyBehaviour()
+    {
+        var handler = new CapturingHandler();
+        var client = new CatalogoProxyClient(new HttpClient(handler));
+
+        await client.GetStatusAsync(
+            "movie:tmdb:1", 109, 1920, false, false, CancellationToken.None);
+
+        var url = handler.Request!.RequestUri!.ToString();
+        Assert.DoesNotContain("device=", url);
+        Assert.Contains("max_width=1920", url);
+        Assert.Contains("supports_4k=0", url);
+        Assert.Contains("supports_dv=0", url);
+    }
+
+    private static JsonElement DeviceFromUrl(string url)
+    {
+        const string marker = "&device=";
+        var start = url.IndexOf(marker, StringComparison.Ordinal);
+        Assert.True(start >= 0, url);
+        var value = url[(start + marker.Length)..];
+        var end = value.IndexOf('&', StringComparison.Ordinal);
+        if (end >= 0)
+        {
+            value = value[..end];
+        }
+        return JsonDocument.Parse(Uri.UnescapeDataString(value)).RootElement;
     }
 
     private sealed class CapturingHandler : HttpMessageHandler

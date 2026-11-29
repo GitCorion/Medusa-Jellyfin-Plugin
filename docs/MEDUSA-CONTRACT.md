@@ -8,6 +8,10 @@ Medusa consume de verdad.
 - Medusa: `main` (`e1ad950`) y build `2.4.2-beta.6`.
 - Jellyfin: 12.4.
 
+La negociación por dispositivo descrita en §2 y §8 es **aditiva**: no cambia
+`api_version=1`, no renombra campos y los clientes que no envían `device`
+siguen recibiendo exactamente la misma respuesta que en 1.1.4.0.
+
 ## 1. Flujo real de Medusa
 
 Medusa no pide `PlaybackInfo` en frío. El orden es:
@@ -50,9 +54,10 @@ Anónimo. Medusa lo considera soportado solo si:
 contenga `status` y `prepare`. **Añadir features es seguro; quitarlas,
 renombrarlas o cambiar `api_version` rompe la detección.**
 
-### `GET /Medusa/Status/{itemId}?release=`
+### `GET /Medusa/Status/{itemId}?release=&device=`
 
-Autenticado. Devuelve:
+Autenticado. `device` es **opcional**: un JSON URL-encoded con capacidades del
+dispositivo (ver §8). Devuelve:
 
 ```json
 {
@@ -60,9 +65,24 @@ Autenticado. Devuelve:
   "item_id": "...",
   "key": "movie:tmdb:...",
   "release_id": 123,
-  "status": { "...": "..." }
+  "status": { "...": "..." },
+  "recommended_media_source_id": "...",
+  "recommended_release_id": 123,
+  "versions": [ { "...": "..." } ],
+  "media_source_versions": [
+    { "media_source_id": "...", "release_id": 123 }
+  ]
 }
 ```
+
+`media_source_versions` es **aditivo y opcional para el cliente**: mapea cada
+`MediaSource.Id` de Jellyfin con su `release_id`, aunque
+`CatalogoMediaSourceManager.ApplyLocalPath` ya haya reescrito `Path` a un
+fichero local (el plugin guarda el release antes de esa reescritura). Medusa
+puede usar este mapa para enviar el `release` correcto aunque `Path` ya no
+contenga `?release=`. El orden es el mismo que el de `MediaSources`; el plugin
+no reordena las fuentes ni introduce cambios de `Path`/`Id` distintos del
+`ApplyLocalPath` ya existente.
 
 Medusa usa, entre otros:
 
@@ -95,7 +115,13 @@ semántica.
   **no arranca automáticamente** otra versión: lo anuncia para que Medusa lo
   muestre.
 - `recommended_release_id` y `recommended_media_source_id` señalan la mejor
-  alternativa disponible para que la interfaz la ofrezca como sugerencia.
+  alternativa disponible para que la interfaz la ofrezca como sugerencia. Si
+  TOD incluye `status.selection.matched_release_id`, ese valor manda y las
+  heurísticas antiguas (`release` pedido, `recommended_release_id` de TOD,
+  compatibilidad por nombre/resolución) se usan sólo cuando falta.
+- `versions[].match_score` (número, opcional) y `status.selection`
+  (`matched_release_id`, `reason`, `score_breakdown`; opcional) se reenvían sin
+  modificar dentro de `status`; `match_score` también se expone en `versions`.
 - Hay un `.strm` multiversión (sin `release`) y un `.strm` por versión
   (`&release=<id>`). Si el cliente pasa `release=` o abre un `.strm` de
   versión, esa elección se respeta. Sólo se considera inviable si TOD marca
@@ -110,11 +136,12 @@ Comportamientos especiales:
 - `404` o error de red: Medusa sigue en modo *fail-open* como un ítem normal.
 - `is_catalog: false`: Medusa reproduce como cualquier ítem de Jellyfin.
 
-### `POST /Medusa/Prepare/{itemId}?release=`
+### `POST /Medusa/Prepare/{itemId}?release=&device=`
 
 Autenticado. Medusa lo llama una sola vez tras ver `stream_ready=false`.
 Espera éxito y luego sigue haciendo poll de `Status`. Un `503` con `message`
-se muestra en el overlay.
+se muestra en el overlay. Acepta el mismo parámetro `device` opcional que
+`Status`.
 
 ### `POST/DELETE /Medusa/Lease/{itemId}`
 
@@ -160,6 +187,10 @@ descrito arriba, con o sin credenciales Trakt o clave TMDB configuradas.
    el caso de un `.strm` frío con subtítulos de texto.
 10. **`GetPlaybackMediaSources`** no debe bloquearse varios segundos en el
     camino de Medusa. Medusa ya hace su propio overlay y poll.
+11. **`device`, `selection`, `match_score` y `media_source_versions`** son
+    opcionales y aditivos. Si no se envía `device`, TOD recibe sólo los
+    parámetros legacy `max_width`/`supports_4k`/`supports_dv`, igual que en
+    1.1.4.0. `api_version` sigue siendo `1`.
 
 ## 4. Matriz de riesgo
 
@@ -243,3 +274,68 @@ Estado actual:
 - Sin migraciones de base de datos.
 - Se puede volver a `1.1.4.0` instalando el DLL anterior.
 - El manifiesto y el GUID del plugin no cambian.
+
+## 8. Negociación consciente del dispositivo (aditiva)
+
+### Parámetro `device` (opcional)
+
+`GET /Medusa/Status/{itemId}` y `POST /Medusa/Prepare/{itemId}` aceptan
+`?device=<JSON URL-encoded>` con esta forma. **Todos los campos son
+opcionales**; lo que falte degrada al comportamiento anterior:
+
+```json
+{
+  "max_width": 1920,
+  "video_codecs": ["h264", "hevc"],
+  "supports_4k": false,
+  "supports_dv": false,
+  "supports_hdr10": false,
+  "audio_codecs": ["aac", "ac3"],
+  "audio_passthrough": "off",
+  "preferred_audio": ["castellano"],
+  "max_bitrate_bps": 120000000
+}
+```
+
+El plugin valida el JSON (máximo 4096 caracteres, objeto, campos desconocidos
+o mal tipados se ignoran) y lo reenvía a TOD como
+`&device=<urlencoded JSON>` en `/status` y `/prepare`. Los parámetros legacy
+`max_width`, `supports_4k` y `supports_dv` se mantienen: los valores explícitos
+del query ganan; si no vienen, se derivan de `device` para TOD antiguo. Un
+cliente que no envíe `device` no verá ningún parámetro nuevo.
+
+### Respuesta de TOD y recomendación
+
+TOD puede añadir, sin romper el contrato:
+
+- `selection`: `{"matched_release_id": 123 | null, "reason":
+  "device_match" | "manual" | "none", "score_breakdown": [...]}`.
+- `versions[].match_score`: número.
+
+El plugin reenvía `status` **sin reescribirlo**. Usa
+`status.selection.matched_release_id` como fuente principal de
+`recommended_release_id`/`recommended_media_source_id`; si está ausente o es
+`null`, aplica las heurísticas existentes (release pedido si está disponible,
+`status.recommended_release_id`, coincidencia por etiqueta/resolución).
+`match_score` se publica además en cada entrada de `versions`.
+
+### `media_source_versions`
+
+Array aditivo de `{"media_source_id": string, "release_id": int}` en la
+respuesta de `Status`, en el mismo orden que los `MediaSources` de Jellyfin.
+Permite a Medusa identificar la versión seleccionada manualmente por
+`MediaSource.Id` incluso cuando `ApplyLocalPath` ha sustituido `Path` por una
+ruta local sin `?release=`. El plugin no cambia el orden ni los `Id` de las fuentes, y no
+modifica `Path` salvo por el `ApplyLocalPath` preexistente; sólo recuerda el
+release leído del `.strm`/URL antes de la reescritura.
+
+### Compatibilidad
+
+- `api_version` sigue siendo `1`; no se añaden ni quitan features obligatorias.
+- Clientes antiguos (`maxWidth`/`supports4k`/`supportsDv`, sin `device`):
+  respuesta idéntica a la descrita en §2.
+- TOD antiguo (sin `selection`/`match_score`): recomendación y `versions`
+  idénticas a las de 1.1.4.0; `match_score` y `selection` simplemente no
+  aparecen.
+- Tests de congelación: `DeviceCapabilitiesTests.cs`,
+  `CatalogoProxyClientTests.cs` y `DeviceNegotiationTests.cs`.
