@@ -454,7 +454,10 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
                     key, resolved, null, null, null, cancellationToken,
                     respectPinned: releaseId is not null)
                 .ConfigureAwait(false);
-            resolved = effectiveReleaseId ?? ReleaseId(status) ?? resolved;
+            var resolvedFromStatus = effectiveReleaseId ?? ReleaseId(status) ?? resolved;
+            resolved = ShouldPinReleaseForMediaInfo(releaseId, status)
+                ? resolvedFromStatus
+                : null;
             complete = IsComplete(status);
             if (prepare && (resolved is null || !IsReady(status)))
             {
@@ -473,7 +476,10 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
 
                 status = await proxy.GetStatusAsync(key, resolved, cancellationToken)
                     .ConfigureAwait(false);
-                resolved = ReleaseId(status) ?? resolved;
+                var statusRelease = ReleaseId(status) ?? resolved;
+                resolved = ShouldPinReleaseForMediaInfo(releaseId, status)
+                    ? statusRelease
+                    : null;
                 complete = IsComplete(status);
                 if (waitSeconds > 0 && !IsReady(status) && IsWaitable(status))
                 {
@@ -481,7 +487,10 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
                             proxy, key, resolved, status, waitSeconds,
                             cancellationToken)
                         .ConfigureAwait(false);
-                    resolved = ReleaseId(status) ?? resolved;
+                    var waitedRelease = ReleaseId(status) ?? resolved;
+                    resolved = ShouldPinReleaseForMediaInfo(releaseId, status)
+                        ? waitedRelease
+                        : null;
                     complete = IsComplete(status);
                 }
             }
@@ -513,6 +522,32 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
     /// </summary>
     /// <param name="status">Respuesta de /status de TOD.</param>
     /// <returns><c>true</c> si el fichero está completo.</returns>
+    /// <summary>
+    /// Cuando el .strm principal no fija versión y TOD resuelve el ítem desde
+    /// <c>library</c>, no se debe pasar un <c>release_id</c> antiguo a
+    /// <c>/media-info</c>, o TOD ocultará <c>local_path</c>.
+    /// </summary>
+    /// <param name="pinnedReleaseId">Versión fijada en la URL del .strm.</param>
+    /// <param name="status">Respuesta de /status de TOD.</param>
+    /// <returns><c>true</c> si conviene pasar release_id a /media-info.</returns>
+    public static bool ShouldPinReleaseForMediaInfo(int? pinnedReleaseId, JsonElement status)
+    {
+        if (pinnedReleaseId is not null)
+        {
+            return true;
+        }
+
+        if (status.ValueKind == JsonValueKind.Object
+            && status.TryGetProperty("source", out var sourceProp)
+            && sourceProp.ValueKind == JsonValueKind.String
+            && string.Equals(sourceProp.GetString(), "library", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     public static bool IsComplete(JsonElement status)
     {
         if (status.ValueKind != JsonValueKind.Object)

@@ -177,4 +177,15 @@ public class PlaybackReadinessTests
     [InlineData("/mnt/fichier/Peliculas/Virus.mkv", "mkv", false, false)]
     public void IsStrmPathOrContainer_IdentifiesStrmItems(string? path, string? container, bool isShortcut, bool expected)
         => Assert.Equal(expected, CatalogoMediaSourceManager.IsStrmPathOrContainer(path, container, isShortcut));
+
+    [Fact]
+    public void ShouldPinReleaseForMediaInfo_SkipsReleaseIdForUnpinnedLibraryStatus()
+    {
+        var libraryStatus = Json("{\"source\":\"library\",\"release_id\":23772}");
+        var torrentStatus = Json("{\"source\":\"torrent\",\"release_id\":23772}");
+
+        Assert.False(CatalogoMediaSourceManager.ShouldPinReleaseForMediaInfo(null, libraryStatus));
+        Assert.True(CatalogoMediaSourceManager.ShouldPinReleaseForMediaInfo(999, libraryStatus));
+        Assert.True(CatalogoMediaSourceManager.ShouldPinReleaseForMediaInfo(null, torrentStatus));
+    }
 }
