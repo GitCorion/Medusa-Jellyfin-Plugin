@@ -220,6 +220,7 @@ public class DeviceNegotiationTests
             Assert.Equal(
                 JsonValueKind.Null,
                 json.GetProperty("recommended_media_source_id").ValueKind);
+            Assert.True(json.GetProperty("recommendation_pending").GetBoolean());
         }
         finally
         {

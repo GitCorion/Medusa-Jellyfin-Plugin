@@ -303,6 +303,11 @@ public class CatalogoController : ControllerBase
                 status,
                 recommended_media_source_id = recommendedMediaSourceId,
                 recommended_release_id = recommendedReleaseId,
+                // TOD ha elegido una versión pero Jellyfin aún no expone su
+                // MediaSource (refresco en curso): Medusa debe esperar, no
+                // reproducir la primera fuente compatible que encuentre.
+                recommendation_pending = recommendedReleaseId is not null
+                    && recommendedMediaSourceId is null,
                 versions,
                 media_source_versions = mediaSourceVersions
             });

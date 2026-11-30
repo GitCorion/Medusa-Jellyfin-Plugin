@@ -268,6 +268,14 @@ Estado actual:
   no es Medusa. Sin contexto HTTP se aplica compatibilidad.
 - `MediaSources`, `Path`, `stream_ready` y `HideTextSubtitles` siguen igual.
 
+### Recomendación pendiente (1.2.0.15)
+
+Cuando TOD recomienda un release pero Jellyfin aún no expone su MediaSource
+(durante un refresco de biblioteca), `/Medusa/Status` devuelve
+`recommendation_pending=true` con `recommended_media_source_id=null`. Medusa
+debe esperar a que aparezca ese MediaSource en lugar de reproducir la primera
+fuente compatible, que podría ser una versión fría o incompatible.
+
 ### Audio compatible (1.2.0.14)
 
 - `PreferCompatibleAudio` (configuración del plugin, **encendido por defecto**):
