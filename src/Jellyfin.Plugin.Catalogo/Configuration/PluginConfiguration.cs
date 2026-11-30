@@ -39,6 +39,14 @@ public class PluginConfiguration : BasePluginConfiguration
     public int NativePrebufferSeconds { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether audio tracks that most TV
+    /// clients cannot decode (TrueHD, DTS) are hidden from MediaSources when
+    /// a compatible track (AAC/AC3/EAC3) also exists. This keeps Medusa in
+    /// direct play instead of forcing a Jellyfin HLS transcode. Enabled by default.
+    /// </summary>
+    public bool PreferCompatibleAudio { get; set; } = true;
+
+    /// <summary>
     /// Gets or sets the TMDB API key (v3) used by the server-side TMDB proxy
     /// and by Medusa. It is never sent to devices via Capabilities.
     /// </summary>

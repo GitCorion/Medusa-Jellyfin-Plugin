@@ -8,6 +8,7 @@ using Jellyfin.Plugin.Catalogo.Services;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.MediaInfo;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -353,6 +354,44 @@ public class DeviceNegotiationTests
 
         public override IReadOnlyList<MediaSourceInfo> GetMediaSources(bool enablePathSubstitution)
             => Sources;
+    }
+
+    [Fact]
+    public void HideUnsupportedAudio_Keeps_Decodable_Tracks()
+    {
+        var source = new MediaSourceInfo
+        {
+            Id = "source-1",
+            MediaStreams = new List<MediaStream>
+            {
+                new() { Index = 0, Type = MediaStreamType.Video, Codec = "h264" },
+                new() { Index = 1, Type = MediaStreamType.Audio, Codec = "eac3" },
+                new() { Index = 2, Type = MediaStreamType.Audio, Codec = "truehd" },
+            }
+        };
+
+        var result = CatalogoMediaSourceManager.HideUnsupportedAudio(new[] { source });
+
+        Assert.Equal(2, source.MediaStreams!.Count);
+        Assert.DoesNotContain(source.MediaStreams, stream => stream.Codec == "truehd");
+        Assert.Contains(source.MediaStreams, stream => stream.Codec == "eac3");
+        Assert.Single(result);
+    }
+
+    [Fact]
+    public void HideUnsupportedAudio_Keeps_Everything_When_No_Compatible_Track()
+    {
+        var source = new MediaSourceInfo
+        {
+            Id = "source-2",
+            MediaStreams = new List<MediaStream>
+            {
+                new() { Index = 1, Type = MediaStreamType.Audio, Codec = "truehd" },
+            }
+        };
+
+        CatalogoMediaSourceManager.HideUnsupportedAudio(new[] { source });
+        Assert.Single(source.MediaStreams!);
     }
 
     private sealed class RecordingHandler(string body) : HttpMessageHandler

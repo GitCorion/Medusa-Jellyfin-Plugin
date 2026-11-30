@@ -94,7 +94,7 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
             await ApplyLocalMediaSourcesAsync(
                     item, fastSources, null, null, null, native, cancellationToken)
                 .ConfigureAwait(false);
-            return HideTextSubtitles(fastSources);
+            return DecorateSourcesForMedusa(fastSources);
         }
 
         try
@@ -146,7 +146,7 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
                 // Con .strm / TOD sobre HTTP, Jellyfin intenta extraer los subtítulos
                 // de texto con ffmpeg leyendo el fichero entero por HTTP: satura el
                 // servidor y bloquea el inicio del vídeo. Se ocultan siempre.
-                return HideTextSubtitles(sources);
+                return DecorateSourcesForMedusa(sources);
             }
         }
         catch (Exception ex)
@@ -163,7 +163,7 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         await ApplyLocalMediaSourcesAsync(
                 item, fallbackSources, null, null, null, native, cancellationToken)
             .ConfigureAwait(false);
-        return HideTextSubtitles(fallbackSources);
+        return DecorateSourcesForMedusa(fallbackSources);
     }
 
     /// <inheritdoc />
@@ -203,7 +203,7 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
                 {
                     FixSourceForCatalogo(source, item, native);
                 }
-                HideTextSubtitles(sources);
+                DecorateSourcesForMedusa(sources);
             }
             else if (IsStrmItem(item))
             {
@@ -233,7 +233,7 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
                         item, new[] { source }, null, null, null, native, cancellationToken)
                     .ConfigureAwait(false);
                 FixSourceForCatalogo(source, item, native);
-                HideTextSubtitles(new[] { source });
+                DecorateSourcesForMedusa(new[] { source });
             }
             else if (IsStrmItem(item))
             {
@@ -607,6 +607,63 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         return sources;
     }
 
+    /// <summary>
+    /// Oculta las pistas de audio que la mayoría de TVs no pueden decodificar
+    /// (TrueHD/DTS) cuando existe otra pista compatible. Jellyfin entonces
+    /// elige AAC/AC3/EAC3 y puede hacer direct play sin ffmpeg. El dispositivo
+    /// con passthrough real puede desactivar esto en la configuración.
+    /// </summary>
+    public static IReadOnlyList<MediaSourceInfo> HideUnsupportedAudio(
+        IReadOnlyList<MediaSourceInfo> sources, bool preferCompatible = true)
+    {
+        if (!preferCompatible)
+        {
+            return sources;
+        }
+
+        string[] exotic = { "truehd", "dts", "dts-hd", "dts-hd ma", "dtses" };
+        foreach (var source in sources)
+        {
+            var streams = source.MediaStreams;
+            if (streams is null || streams.Count == 0)
+            {
+                continue;
+            }
+
+            var audio = streams
+                .Where(stream => stream.Type == MediaStreamType.Audio)
+                .ToList();
+            if (audio.Count <= 1)
+            {
+                continue;
+            }
+
+            var hidden = audio
+                .Where(stream => exotic.Contains((stream.Codec ?? string.Empty).Trim().ToLowerInvariant()))
+                .ToList();
+            var compatible = audio.Except(hidden).ToList();
+            if (hidden.Count == 0 || compatible.Count == 0)
+            {
+                continue;
+            }
+
+            source.MediaStreams = streams.Except(hidden).ToList();
+        }
+
+        return sources;
+    }
+
+    /// <summary>
+    /// Aplica el filtro común a todas las respuestas de MediaSources.
+    /// </summary>
+    public static IReadOnlyList<MediaSourceInfo> DecorateSourcesForMedusa(
+        IReadOnlyList<MediaSourceInfo> sources)
+    {
+        HideTextSubtitles(sources);
+        return HideUnsupportedAudio(
+            sources, Plugin.Instance?.Configuration.PreferCompatibleAudio ?? true);
+    }
+
     private async Task SaveStreamsAsync(
         BaseItem item,
         IReadOnlyList<MediaStream> streams,
@@ -806,7 +863,7 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
             source.Container = "mkv";
         }
 
-        HideTextSubtitles(new[] { source });
+        DecorateSourcesForMedusa(new[] { source });
     }
 
     private async Task ApplyLocalMediaSourcesAsync(

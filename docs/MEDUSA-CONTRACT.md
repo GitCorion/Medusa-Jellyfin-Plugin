@@ -268,6 +268,20 @@ Estado actual:
   no es Medusa. Sin contexto HTTP se aplica compatibilidad.
 - `MediaSources`, `Path`, `stream_ready` y `HideTextSubtitles` siguen igual.
 
+### Audio compatible (1.2.0.14)
+
+- `PreferCompatibleAudio` (configuración del plugin, **encendido por defecto**):
+  cuando un `MediaSource` tiene varias pistas de audio, se ocultan de la
+  respuesta `TrueHD`/`DTS`/`DTS-HD` si existe al menos una pista
+  `AAC`/`AC3`/`EAC3`. Así Jellyfin elige una pista reproducible y hace
+  DirectPlay del fichero local sin lanzar ffmpeg/HLS en el servidor.
+- Medusa (2.5.x con modo todoterreno) pide `PlaybackInfo` con
+  `EnableTranscoding=false`, `EnableDirectPlay=true` y
+  `EnableDirectStream=true`; si una pista falla, renegocia `AudioStreamIndex`
+  o cambia de versión antes que pedir transcodificación.
+- Los clientes que necesiten TrueHD/DTS con passthrough pueden desactivar
+  `PreferCompatibleAudio` en la configuración del plugin.
+
 ## 7. Rollback
 
 - `NativeMode` apagado devuelve el camino actual.

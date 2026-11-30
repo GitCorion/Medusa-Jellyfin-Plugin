@@ -45,6 +45,15 @@
                         Prepare cold catalog items from Jellyfin clients that are not Medusa. Medusa keeps its own preparation flow. Experimental and disabled by default.
                     </div>
                 </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="PreferCompatibleAudio" name="PreferCompatibleAudio" type="checkbox" is="emby-checkbox" />
+                        <span data-i18n="audioLabel">Prefer compatible audio</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription" data-i18n="audioDesc">
+                        Hide TrueHD/DTS tracks from MediaSources when a decodable AAC/AC3/EAC3 track exists, so Jellyfin chooses direct play instead of transcoding on the server. Enabled by default.
+                    </div>
+                </div>
                 <div class="inputContainer">
                     <label class="inputLabel inputLabelUnfocused" for="NativePrebufferSeconds" data-i18n="prebufferLabel">Native prebuffer (seconds)</label>
                     <input id="NativePrebufferSeconds" name="NativePrebufferSeconds" type="number" min="0" max="30" is="emby-input" value="0" placeholder="0" />
