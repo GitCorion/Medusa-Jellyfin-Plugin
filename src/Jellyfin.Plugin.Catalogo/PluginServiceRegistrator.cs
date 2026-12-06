@@ -22,10 +22,12 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     {
         serviceCollection.AddHttpClient<CatalogoProxyClient>();
         serviceCollection.AddSingleton<MedusaDataStore>();
+        serviceCollection.AddSingleton<LibraryChangeTracker>();
         serviceCollection.AddHttpClient<TmdbProxyClient>();
         serviceCollection.AddHttpClient<TraktTokenService>();
         serviceCollection.AddHttpContextAccessor();
         serviceCollection.AddHostedService<PlaybackLeaseService>();
+        serviceCollection.AddHostedService(sp => sp.GetRequiredService<LibraryChangeTracker>());
         serviceCollection
             .AddControllers()
             .AddApplicationPart(typeof(Plugin).Assembly);

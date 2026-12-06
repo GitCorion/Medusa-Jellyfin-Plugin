@@ -1,9 +1,12 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Jellyfin.Plugin.Catalogo.Playback;
 using Jellyfin.Plugin.Catalogo.Services;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Providers;
+using MediaBrowser.Model.IO;
 using MediaBrowser.Model.Dto;
 using Jellyfin.Data.Enums;
 using MediaBrowser.Model.Entities;
@@ -25,12 +28,18 @@ namespace Jellyfin.Plugin.Catalogo.Api;
 [Produces("application/json")]
 public class CatalogoController : ControllerBase
 {
+    private static readonly ConcurrentDictionary<Guid, int> _seasonMergeVersions = new();
+
     private readonly ILibraryManager _libraryManager;
     private readonly CatalogoProxyClient _proxy;
     private readonly ILogger<CatalogoController> _logger;
     private readonly MedusaDataStore? _store;
     private readonly TmdbProxyClient? _tmdb;
     private readonly TraktTokenService? _trakt;
+    private readonly LibraryChangeTracker? _changeTracker;
+    private readonly ILibraryMonitor? _libraryMonitor;
+    private readonly IDirectoryService? _directoryService;
+    private readonly IFileSystem? _fileSystem;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CatalogoController"/> class.
@@ -43,7 +52,11 @@ public class CatalogoController : ControllerBase
         ILogger<CatalogoController> logger,
         MedusaDataStore? store = null,
         TmdbProxyClient? tmdb = null,
-        TraktTokenService? trakt = null)
+        TraktTokenService? trakt = null,
+        LibraryChangeTracker? changeTracker = null,
+        ILibraryMonitor? libraryMonitor = null,
+        IDirectoryService? directoryService = null,
+        IFileSystem? fileSystem = null)
     {
         _libraryManager = libraryManager;
         _proxy = proxy;
@@ -51,6 +64,10 @@ public class CatalogoController : ControllerBase
         _store = store;
         _tmdb = tmdb;
         _trakt = trakt;
+        _changeTracker = changeTracker;
+        _libraryMonitor = libraryMonitor;
+        _directoryService = directoryService;
+        _fileSystem = fileSystem;
     }
 
     private MedusaDataStore Store => _store
@@ -86,7 +103,9 @@ public class CatalogoController : ControllerBase
                 "versions",
                 "version-negotiation",
                 "tmdb-proxy",
-                "trakt-sync"
+                "trakt-sync",
+                "library-refresh",
+                "library-changes"
             },
             native_mode = Plugin.Instance?.Configuration.NativeMode ?? false,
             proxy_configured = !string.IsNullOrWhiteSpace(
@@ -847,6 +866,621 @@ public class CatalogoController : ControllerBase
         // siendo reproducible.
         return (key, release ?? releaseId, release.HasValue || releaseId is not null);
     }
+    /// <summary>
+    /// Returns incremental library changes tracked in memory since <paramref name="since"/>.
+    /// </summary>
+    [HttpGet("Library/Changes")]
+    public ActionResult GetLibraryChanges(
+        [FromQuery] long since = 0,
+        [FromQuery(Name = "instance_id")] string? instanceId = null)
+    {
+        var snapshot = _changeTracker?.GetChangesSince(since, instanceId)
+            ?? new LibraryChangesSnapshot(
+                0,
+                string.Empty,
+                Reset: false,
+                Truncated: false,
+                Array.Empty<string>(),
+                Array.Empty<string>());
+        return Ok(new
+        {
+            revision = snapshot.Revision,
+            instance_id = snapshot.InstanceId,
+            reset = snapshot.Reset,
+            truncated = snapshot.Truncated,
+            upserted_ids = snapshot.UpsertedIds,
+            removed_ids = snapshot.RemovedIds
+        });
+    }
+
+    /// <summary>
+    /// Resolves and refreshes newly written or removed .strm paths directly in
+    /// <see cref="ILibraryManager"/> without triggering a full parent folder scan.
+    /// </summary>
+    [HttpPost("Library/Refresh")]
+    public async Task<ActionResult> RefreshLibraryPaths([FromBody] LibraryRefreshInput? input)
+    {
+        var paths = (input?.Paths ?? Array.Empty<string>())
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => p.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .Take(500)
+            .ToList();
+        if (paths.Count == 0)
+        {
+            return Ok(new
+            {
+                ok = true,
+                refreshed = 0,
+                created = 0,
+                targeted = 0,
+                deleted = 0,
+                revision = _changeTracker?.CurrentRevision ?? 0
+            });
+        }
+
+        var created = 0;
+        var deleted = 0;
+        var bumped = 0;
+        var targetedItems = new List<BaseItem>();
+        var seasonFileTargets = new List<(string FilePath, MediaBrowser.Controller.Entities.TV.Season Season)>();
+        var seenIds = new HashSet<Guid>();
+        var seenEpisodeFiles = new HashSet<string>(StringComparer.Ordinal);
+        var seenDeletedIds = new HashSet<Guid>();
+        var fallbackMonitorPaths = new List<string>();
+
+        var targetDirs = new List<string>();
+        var seenDirs = new HashSet<string>(StringComparer.Ordinal);
+        var pathsByDir = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var path in paths)
+        {
+            _directoryService?.Invalidate(path);
+            if (!System.IO.File.Exists(path) && !Directory.Exists(path))
+            {
+                var existingPathItem = _libraryManager.FindByPath(path, null);
+                if (existingPathItem is not null
+                    && existingPathItem is not CollectionFolder
+                    && existingPathItem is not UserRootFolder
+                    && seenDeletedIds.Add(existingPathItem.Id))
+                {
+                    try
+                    {
+                        _libraryManager.DeleteItem(
+                            existingPathItem,
+                            new DeleteOptions { DeleteFileLocation = false });
+                        _changeTracker?.Record(existingPathItem, isDelete: true);
+                        deleted++;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Direct file delete failed for {Path}", path);
+                        fallbackMonitorPaths.Add(path);
+                    }
+                }
+            }
+
+            var parentDir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                _directoryService?.Invalidate(parentDir);
+                if (seenDirs.Add(parentDir))
+                {
+                    targetDirs.Add(parentDir);
+                }
+
+                if (System.IO.File.Exists(path))
+                {
+                    if (!pathsByDir.TryGetValue(parentDir, out var dirFiles))
+                    {
+                        dirFiles = new List<string>();
+                        pathsByDir[parentDir] = dirFiles;
+                    }
+                    dirFiles.Add(path);
+                }
+            }
+        }
+
+        foreach (var dir in targetDirs)
+        {
+            var existing = _libraryManager.FindByPath(dir, null);
+            if (existing is not null
+                && existing is not CollectionFolder
+                && existing is not UserRootFolder)
+            {
+                if (!Directory.Exists(dir) && !System.IO.File.Exists(dir))
+                {
+                    if (seenDeletedIds.Add(existing.Id))
+                    {
+                        try
+                        {
+                            _libraryManager.DeleteItem(
+                                existing,
+                                new DeleteOptions { DeleteFileLocation = false });
+                            _changeTracker?.Record(existing, isDelete: true);
+                            deleted++;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogDebug(ex, "Direct delete failed for {Path}", dir);
+                            fallbackMonitorPaths.Add(dir);
+                        }
+                    }
+                    continue;
+                }
+
+                // Cuando la carpeta Season ya existe, evitar ValidateChildren sobre los 20-30 archivos
+                // hermanos (tardaba >45s y provocaba fallback/episodios huérfanos): refrescar solo los .strm recibidos.
+                if (existing is MediaBrowser.Controller.Entities.TV.Season existingSeason
+                    && _fileSystem is not null
+                    && _directoryService is not null
+                    && pathsByDir.TryGetValue(dir, out var episodeFiles)
+                    && episodeFiles.Count > 0)
+                {
+                    foreach (var epFile in episodeFiles)
+                    {
+                        if (seenEpisodeFiles.Add(epFile))
+                        {
+                            seasonFileTargets.Add((epFile, existingSeason));
+                        }
+                    }
+                    continue;
+                }
+
+                if (seenIds.Add(existing.Id))
+                {
+                    targetedItems.Add(existing);
+                }
+                continue;
+            }
+
+            if (!Directory.Exists(dir))
+            {
+                continue;
+            }
+
+            var (inserted, wasCreated) = TryResolveAndCreateDirectory(dir);
+            if (inserted is not null)
+            {
+                if (wasCreated)
+                {
+                    created++;
+                }
+                if (seenIds.Add(inserted.Id))
+                {
+                    targetedItems.Add(inserted);
+                }
+            }
+            else
+            {
+                fallbackMonitorPaths.Add(dir);
+            }
+        }
+
+        foreach (var path in fallbackMonitorPaths)
+        {
+            _libraryMonitor?.ReportFileSystemChanged(path);
+        }
+
+        var targetedCount = targetedItems.Count;
+        if (seasonFileTargets.Count > 0 && _fileSystem is not null && _directoryService is not null)
+        {
+            var epOptions = new MetadataRefreshOptions(_directoryService);
+            var seasonsToMerge = new HashSet<MediaBrowser.Controller.Entities.TV.Season>();
+            foreach (var (filePath, season) in seasonFileTargets)
+            {
+                var epItem = ResolveOrCreateEpisodeFile(filePath, season, out var epCreated);
+                if (epItem is null)
+                {
+                    if (seenIds.Add(season.Id))
+                    {
+                        targetedItems.Add(season);
+                        targetedCount++;
+                    }
+                    continue;
+                }
+
+                if (epCreated)
+                {
+                    created++;
+                }
+
+                if (seenIds.Add(epItem.Id))
+                {
+                    targetedItems.Add(epItem);
+                    targetedCount++;
+                }
+                else
+                {
+                    targetedCount++;
+                }
+
+                try
+                {
+                    await epItem.RefreshMetadata(epOptions, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    _changeTracker?.Record(epItem, isDelete: false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Targeted episode refresh failed for {Path}", filePath);
+                }
+
+                if (HasEpisodeSiblingFiles(filePath))
+                {
+                    seasonsToMerge.Add(season);
+                }
+            }
+
+            foreach (var season in seasonsToMerge)
+            {
+                ScheduleBackgroundSeasonMerge(season);
+            }
+        }
+
+        if (targetedItems.Count > 0 && _directoryService is not null)
+        {
+            var options = new MetadataRefreshOptions(_directoryService);
+            foreach (var item in targetedItems)
+            {
+                if (item is MediaBrowser.Controller.Entities.TV.Episode)
+                {
+                    // Ya se refrescó arriba de forma puntual sin pasar por ValidateChildren.
+                    continue;
+                }
+
+                try
+                {
+                    if (item is Folder folder)
+                    {
+                        await folder.ValidateChildren(
+                            new Progress<double>(),
+                            options,
+                            recursive: false,
+                            allowRemoveRoot: false,
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await item.RefreshMetadata(options, CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+                    _changeTracker?.Record(item, isDelete: false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Targeted refresh failed for {Path}", item.Path);
+                }
+            }
+        }
+
+        if (input?.AddedAt is { } addedAt)
+        {
+            bumped = await BumpAddedDateCreatedIfNeededAsync(
+                paths,
+                targetedItems,
+                _libraryManager,
+                _changeTracker,
+                addedAt,
+                static (target, updateType, ct) => target.UpdateToRepositoryAsync(updateType, ct),
+                _logger).ConfigureAwait(false);
+        }
+
+        return Ok(new
+        {
+            ok = true,
+            refreshed = paths.Count,
+            created,
+            targeted = targetedCount,
+            deleted,
+            bumped,
+            revision = _changeTracker?.CurrentRevision ?? 0
+        });
+    }
+
+    private BaseItem? ResolveOrCreateEpisodeFile(
+        string filePath,
+        MediaBrowser.Controller.Entities.TV.Season season,
+        out bool created)
+    {
+        created = false;
+        var existing = _libraryManager.FindByPath(filePath, null);
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        if (_fileSystem is null || _directoryService is null)
+        {
+            return null;
+        }
+
+        var fsEntry = _fileSystem.GetFileInfo(filePath);
+        if (!fsEntry.Exists)
+        {
+            return null;
+        }
+
+        var collectionType = _libraryManager.GetContentType(season);
+        var resolved = _libraryManager.ResolvePath(
+            fsEntry,
+            season,
+            _directoryService,
+            collectionType);
+        if (resolved is null)
+        {
+            return null;
+        }
+
+        if (resolved is MediaBrowser.Controller.Entities.TV.Episode ep)
+        {
+            if (ep.SeasonId == Guid.Empty)
+            {
+                ep.SeasonId = season.Id;
+            }
+            if (ep.SeriesId == Guid.Empty && season.SeriesId != Guid.Empty)
+            {
+                ep.SeriesId = season.SeriesId;
+            }
+        }
+
+        if (_libraryManager.GetItemById(resolved.Id) is null)
+        {
+            _libraryManager.CreateItem(resolved, season);
+            created = true;
+        }
+
+        return resolved;
+    }
+
+    private static bool HasEpisodeSiblingFiles(string filePath)
+    {
+        var dir = Path.GetDirectoryName(filePath);
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+        {
+            return false;
+        }
+
+        var name = Path.GetFileNameWithoutExtension(filePath);
+        var split = name.IndexOf(" - ", StringComparison.Ordinal);
+        var prefix = split > 0 ? name[..split] : name;
+        if (string.IsNullOrWhiteSpace(prefix))
+        {
+            return false;
+        }
+
+        var count = 0;
+        foreach (var candidate in Directory.EnumerateFiles(dir, "*.strm"))
+        {
+            var candidateName = Path.GetFileNameWithoutExtension(candidate);
+            if (candidateName.Equals(prefix, StringComparison.OrdinalIgnoreCase)
+                || candidateName.StartsWith(prefix + " - ", StringComparison.OrdinalIgnoreCase))
+            {
+                count++;
+                if (count > 1)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private void ScheduleBackgroundSeasonMerge(MediaBrowser.Controller.Entities.TV.Season season)
+    {
+        if (_directoryService is null)
+        {
+            return;
+        }
+
+        var version = _seasonMergeVersions.AddOrUpdate(season.Id, 1, static (_, current) => current + 1);
+        var directoryService = _directoryService;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                if (!_seasonMergeVersions.TryGetValue(season.Id, out var latest) || latest != version)
+                {
+                    return;
+                }
+
+                var options = new MetadataRefreshOptions(directoryService);
+                await season.ValidateChildren(
+                    new Progress<double>(),
+                    options,
+                    recursive: false,
+                    allowRemoveRoot: false,
+                    CancellationToken.None).ConfigureAwait(false);
+                _changeTracker?.Record(season, isDelete: false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Background season merge failed for {Path}", season.Path);
+            }
+        });
+    }
+
+    /// <summary>
+    /// Eleva <see cref="BaseItem.DateCreated"/> cuando el usuario añade explícitamente un título
+    /// que tenía un artefacto o carpeta previa más antigua, conservando el mismo Id.
+    /// </summary>
+    public static async Task<int> BumpAddedDateCreatedIfNeededAsync(
+        IReadOnlyList<string> paths,
+        IReadOnlyList<BaseItem> targetedItems,
+        ILibraryManager libraryManager,
+        LibraryChangeTracker? changeTracker,
+        DateTimeOffset addedAt,
+        Func<BaseItem, ItemUpdateType, CancellationToken, Task> persistItem,
+        ILogger logger)
+    {
+        var addedUtc = addedAt.ToUniversalTime().UtcDateTime;
+        var candidates = new List<BaseItem>();
+        var seenIds = new HashSet<Guid>();
+
+        void AddCandidate(BaseItem? candidate)
+        {
+            if (candidate is null
+                || candidate is CollectionFolder
+                || candidate is UserRootFolder
+                || candidate.Id == Guid.Empty
+                || !seenIds.Add(candidate.Id))
+            {
+                return;
+            }
+            candidates.Add(candidate);
+        }
+
+        foreach (var path in paths)
+        {
+            var resolved = libraryManager.FindByPath(path, null);
+            AddCandidate(resolved);
+            if (resolved is MediaBrowser.Controller.Entities.TV.Episode episode && episode.Series is not null)
+            {
+                AddCandidate(episode.Series);
+            }
+        }
+
+        foreach (var item in targetedItems)
+        {
+            AddCandidate(item);
+            if (item is Folder folder
+                && item is not MediaBrowser.Controller.Entities.TV.Series
+                && item is not MediaBrowser.Controller.Entities.TV.Season)
+            {
+                foreach (var child in folder.Children)
+                {
+                    AddCandidate(child);
+                }
+            }
+            if (item is MediaBrowser.Controller.Entities.TV.Episode episode && episode.Series is not null)
+            {
+                AddCandidate(episode.Series);
+            }
+        }
+
+        var bumped = 0;
+        foreach (var target in candidates)
+        {
+            if (target.DateCreated >= addedUtc)
+            {
+                continue;
+            }
+
+            try
+            {
+                target.DateCreated = addedUtc;
+                await persistItem(target, ItemUpdateType.MetadataEdit, CancellationToken.None)
+                    .ConfigureAwait(false);
+                changeTracker?.Record(target, isDelete: false);
+                bumped++;
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "DateCreated bump failed for {Id} ({Path})", target.Id, target.Path);
+            }
+        }
+
+        return bumped;
+    }
+
+    private (BaseItem? Item, bool Created) TryResolveAndCreateDirectory(string dir)
+    {
+        if (_fileSystem is null || _directoryService is null)
+        {
+            return (null, false);
+        }
+
+        // Sube hasta encontrar el padre existente en Jellyfin (ej. /mnt/catalogo/movies
+        // para películas, o /mnt/catalogo/series para una serie nueva + Season 01).
+        var chain = new Stack<string>();
+        var cursor = dir;
+        Folder? parent = null;
+        while (!string.IsNullOrWhiteSpace(cursor))
+        {
+            var parentPath = Path.GetDirectoryName(cursor);
+            if (string.IsNullOrWhiteSpace(parentPath) || string.Equals(parentPath, cursor, StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            chain.Push(cursor);
+            var candidate = _libraryManager.FindByPath(parentPath, true) as Folder;
+            if (candidate is not null)
+            {
+                parent = candidate;
+                break;
+            }
+
+            cursor = parentPath;
+        }
+
+        if (parent is null || chain.Count == 0)
+        {
+            return (null, false);
+        }
+
+        BaseItem? lastResolved = null;
+        var anyCreated = false;
+        var currentParent = parent;
+        while (chain.Count > 0)
+        {
+            var currentDir = chain.Pop();
+            var existing = _libraryManager.FindByPath(currentDir, null);
+            if (existing is not null)
+            {
+                lastResolved = existing;
+                if (existing is Folder f)
+                {
+                    currentParent = f;
+                }
+                continue;
+            }
+
+            var fsEntry = _fileSystem.GetDirectoryInfo(currentDir);
+            if (!fsEntry.Exists)
+            {
+                return (null, false);
+            }
+
+            var collectionType = _libraryManager.GetContentType(currentParent);
+            var resolved = _libraryManager.ResolvePath(
+                fsEntry,
+                currentParent,
+                _directoryService,
+                collectionType);
+            if (resolved is null)
+            {
+                return (null, false);
+            }
+
+            if (_libraryManager.GetItemById(resolved.Id) is null)
+            {
+                _libraryManager.CreateItem(resolved, currentParent);
+                anyCreated = true;
+            }
+
+            lastResolved = resolved;
+            if (resolved is Folder resolvedFolder)
+            {
+                currentParent = resolvedFolder;
+            }
+        }
+
+        return (lastResolved, anyCreated);
+    }
+}
+
+/// <summary>
+/// Cuerpo aceptado por POST /Medusa/Library/Refresh.
+/// </summary>
+public sealed class LibraryRefreshInput
+{
+    [JsonPropertyName("paths")]
+    public IReadOnlyList<string>? Paths { get; set; }
+
+    [JsonPropertyName("added_at")]
+    public DateTimeOffset? AddedAt { get; set; }
 }
 
 /// <summary>

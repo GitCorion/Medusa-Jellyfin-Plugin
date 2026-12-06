@@ -140,6 +140,9 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
                     item, user, false, enablePathSubstitution, cancellationToken)
                     .ConfigureAwait(false);
                 Decorate(item, sources, info, mappedStreams ?? streams, native);
+                await EnsureSiblingDurationsPersistedAsync(
+                        item, sources, info, cancellationToken)
+                    .ConfigureAwait(false);
                 await ApplyLocalMediaSourcesAsync(
                         item, sources, resolvedKey, resolvedReleaseId, info, native, cancellationToken)
                     .ConfigureAwait(false);
@@ -159,6 +162,10 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
 
         var fallbackSources = await _inner.GetPlaybackMediaSources(
             item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
+            .ConfigureAwait(false);
+        Decorate(item, fallbackSources, null, null, native);
+        await EnsureSiblingDurationsPersistedAsync(
+                item, fallbackSources, null, cancellationToken)
             .ConfigureAwait(false);
         await ApplyLocalMediaSourcesAsync(
                 item, fallbackSources, null, null, null, native, cancellationToken)
@@ -680,28 +687,96 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
         EnsureShortcut(item);
     }
 
-    private async Task EnsureDurationPersistedAsync(
+    private Task EnsureDurationPersistedAsync(
         BaseItem item,
         JsonElement info,
         CancellationToken cancellationToken)
+        => EnsureSiblingDurationsPersistedAsync(
+            item, Array.Empty<MediaSourceInfo>(), info, cancellationToken);
+
+    private Task EnsureSiblingDurationsPersistedAsync(
+        BaseItem primary,
+        IReadOnlyList<MediaSourceInfo> sources,
+        JsonElement? info,
+        CancellationToken cancellationToken)
     {
-        var ticks = CatalogoMediaStreams.DurationTicks(info);
-        if (ticks.HasValue && (!item.RunTimeTicks.HasValue || item.RunTimeTicks.Value < ticks.Value))
+        var libraryManager = _services.GetService<ILibraryManager>();
+        return PersistEffectiveRunTimeTicksAsync(
+            primary,
+            sources,
+            info,
+            libraryManager,
+            static (target, updateType, ct) => target.UpdateToRepositoryAsync(updateType, ct),
+            _logger,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Persists effective duration ticks onto the primary catalog item and any sibling alternate versions.
+    /// </summary>
+    public static async Task PersistEffectiveRunTimeTicksAsync(
+        BaseItem primary,
+        IReadOnlyList<MediaSourceInfo> sources,
+        JsonElement? info,
+        ILibraryManager? libraryManager,
+        Func<BaseItem, ItemUpdateType, CancellationToken, Task> persistItem,
+        ILogger? logger,
+        CancellationToken cancellationToken)
+    {
+        var exactTicks = info.HasValue ? CatalogoMediaStreams.DurationTicks(info.Value) : null;
+        var effectiveTicks = (exactTicks is > 0 ? exactTicks.Value : (long?)null)
+            ?? (primary.RunTimeTicks is > 0 ? primary.RunTimeTicks.Value : (long?)null)
+            ?? DefaultFallbackTicks(primary);
+
+        var targets = new List<BaseItem> { primary };
+        var seenIds = new HashSet<Guid> { primary.Id };
+        if (libraryManager is not null && sources.Count > 0)
         {
-            item.RunTimeTicks = ticks;
+            foreach (var source in sources)
+            {
+                if (!Guid.TryParse(source.Id, out var siblingId)
+                    || siblingId == Guid.Empty
+                    || !seenIds.Add(siblingId))
+                {
+                    continue;
+                }
+
+                var sibling = libraryManager.GetItemById(siblingId);
+                if (sibling is not null && IsStrmItem(sibling))
+                {
+                    targets.Add(sibling);
+                }
+            }
+        }
+
+        foreach (var target in targets)
+        {
+            var fallbackTicks = DefaultFallbackTicks(target);
+            var currentTicks = target.RunTimeTicks;
+            var missing = !currentTicks.HasValue || currentTicks.Value <= 0;
+            var replaceFallbackWithExact = exactTicks is > 0
+                && currentTicks.HasValue
+                && (currentTicks.Value == fallbackTicks || currentTicks.Value < exactTicks.Value)
+                && currentTicks.Value != exactTicks.Value;
+            if (!missing && !replaceFallbackWithExact)
+            {
+                continue;
+            }
+
+            target.RunTimeTicks = effectiveTicks;
             try
             {
-                await item.UpdateToRepositoryAsync(
-                    ItemUpdateType.MetadataEdit, cancellationToken)
+                await persistItem(target, ItemUpdateType.MetadataEdit, cancellationToken)
                     .ConfigureAwait(false);
-                _logger.LogInformation(
-                    "Medusa fast start: persisted RunTimeTicks {Ticks} for {Item}",
-                    ticks.Value,
-                    item.Name);
+                logger?.LogInformation(
+                    "Medusa fast start: persisted RunTimeTicks {Ticks} for {Item} ({Id})",
+                    effectiveTicks,
+                    target.Name,
+                    target.Id);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to persist RunTimeTicks for {Item}", item.Name);
+                logger?.LogWarning(ex, "Failed to persist RunTimeTicks for {Item}", target.Name);
             }
         }
     }
