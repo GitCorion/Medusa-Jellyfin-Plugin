@@ -268,6 +268,23 @@ Estado actual:
   no es Medusa. Sin contexto HTTP se aplica compatibilidad.
 - `MediaSources`, `Path`, `stream_ready` y `HideTextSubtitles` siguen igual.
 
+### Refresco incremental, cambios de biblioteca y RunTimeTicks (1.2.0.16)
+
+- `GET /Medusa/Capabilities` añade las features aditivas `library-refresh` y
+  `library-changes`.
+- `POST /Medusa/Library/Refresh` permite a TOD notificar rutas `.strm` nuevas,
+  actualizadas o eliminadas para refrescar únicamente las carpetas afectadas
+  (con creación de carpetas de película/temporada, fusión en segundo plano de
+  versiones de temporada y ajuste de `DateCreated` cuando `added_at` es más
+  reciente).
+- `GET /Medusa/Library/Changes` expone el delta incremental en memoria
+  (`LibraryChangeTracker`: `revision`, `instance_id`, `reset`, `truncated`,
+  `upserted_ids`, `removed_ids`) para que Medusa detecte altas y borrados sin
+  consultar la BD completa en cada sondeo.
+- `CatalogoMediaSourceManager.PersistEffectiveRunTimeTicksAsync` propaga la
+  duración efectiva (`RunTimeTicks`) también a las versiones hermanas de `.strm`
+  que aún no tienen duración o conservan el valor de respaldo.
+
 ### Recomendación pendiente (1.2.0.15)
 
 Cuando TOD recomienda un release pero Jellyfin aún no expone su MediaSource
