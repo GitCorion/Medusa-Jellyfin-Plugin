@@ -575,12 +575,27 @@ public class CatalogoController : ControllerBase
         // ha resuelto la negociación con las capacidades del dispositivo. El
         // status se reenvía sin tocar; aquí sólo se lee para recomendar.
         int? selectedReleaseId = null;
+        string? selectionReason = null;
         if (status.ValueKind == JsonValueKind.Object
             && status.TryGetProperty("selection", out var selection)
             && selection.ValueKind == JsonValueKind.Object)
         {
             selectedReleaseId = CatalogoProxyClient.ReadInt32(selection, "matched_release_id");
+            if (selection.TryGetProperty("reason", out var selReasonProp)
+                && selReasonProp.ValueKind == JsonValueKind.String)
+            {
+                selectionReason = selReasonProp.GetString();
+            }
         }
+        var statusSource = status.ValueKind == JsonValueKind.Object
+            && status.TryGetProperty("source", out var statusSourceProp)
+            && statusSourceProp.ValueKind == JsonValueKind.String
+                ? statusSourceProp.GetString()
+                : null;
+        var isReadyLibrarySource = requestedReleaseId is null
+            && (string.Equals(statusSource, "library", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(statusSource, "local_seed", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(selectionReason, "library", StringComparison.OrdinalIgnoreCase));
         var hasSelectedRelease = selectedReleaseId is not null;
 
         // Si el release pedido no está disponible (por ejemplo en cooldown),
@@ -649,22 +664,53 @@ public class CatalogoController : ControllerBase
                 recommendedMediaSourceId = byLabel.Source.Id;
                 todRecommendedRelease ??= byLabel.ReleaseId;
             }
+            else if (isReadyLibrarySource)
+            {
+                // TOD ya resolvió a biblioteca/semilla local sin fijar release:
+                // recomendar el .strm principal (sin ReleaseId) o ninguno, nunca
+                // una variante de torrent frío.
+                var mainSource = candidateSources.FirstOrDefault(c =>
+                        c.ReleaseId is null
+                        && !(c.Source.Path ?? string.Empty).Contains("prefer=local", StringComparison.OrdinalIgnoreCase)).Source
+                    ?? candidateSources.FirstOrDefault(c => c.ReleaseId is null).Source;
+                if (mainSource is not null)
+                {
+                    recommendedMediaSourceId = mainSource.Id;
+                }
+            }
             else if (!hasSelectedRelease)
             {
-                // Sin selección de TOD se mantiene la heurística histórica.
-                // Con selección, un candidato genérico podría contradecir el
-                // release elegido por el dispositivo.
+                // Sin selección de TOD se mantiene la heurística histórica,
+                // priorizando fuentes ya disponibles antes de torrents fríos.
+                var availableReleaseIds = new HashSet<int>();
+                foreach (var v in todVersions)
+                {
+                    if (v.TryGetProperty("release_id", out var rProp)
+                        && rProp.ValueKind == JsonValueKind.Number
+                        && rProp.TryGetInt32(out var rVal)
+                        && v.TryGetProperty("available", out var aProp)
+                        && aProp.ValueKind == JsonValueKind.True)
+                    {
+                        availableReleaseIds.Add(rVal);
+                    }
+                }
 
                 var compatibleCandidates = candidateSources.Where(c => c.Compatible).ToList();
+                var preferredPool = availableReleaseIds.Count > 0
+                    ? compatibleCandidates.Where(c => c.ReleaseId is int rId && availableReleaseIds.Contains(rId)).ToList()
+                    : new List<(MediaSourceInfo Source, int? ReleaseId, bool Compatible, bool Is4k, bool IsDv)>();
+                var pool = preferredPool.Count > 0 ? preferredPool : compatibleCandidates;
                 var chosen = supports4k == true
-                    ? (compatibleCandidates.FirstOrDefault(c => c.Is4k).Source
-                        ?? compatibleCandidates.FirstOrDefault(c => c.ReleaseId is not null).Source
+                    ? (pool.FirstOrDefault(c => c.Is4k).Source
+                        ?? pool.FirstOrDefault(c => c.ReleaseId is not null).Source
+                        ?? pool.FirstOrDefault().Source
                         ?? compatibleCandidates.FirstOrDefault().Source)
-                    : (compatibleCandidates.FirstOrDefault(c =>
+                    : (pool.FirstOrDefault(c =>
                             c.ReleaseId is not null
                             && ((c.Source.Name ?? string.Empty).Contains("1080", StringComparison.OrdinalIgnoreCase)
                                 || (c.Source.Name ?? string.Empty).Contains("fhd", StringComparison.OrdinalIgnoreCase))).Source
-                        ?? compatibleCandidates.FirstOrDefault(c => c.ReleaseId is not null).Source
+                        ?? pool.FirstOrDefault(c => c.ReleaseId is not null).Source
+                        ?? pool.FirstOrDefault().Source
                         ?? compatibleCandidates.FirstOrDefault().Source);
                 if (chosen is not null)
                 {

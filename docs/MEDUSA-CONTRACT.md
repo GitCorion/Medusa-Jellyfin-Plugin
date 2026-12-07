@@ -268,6 +268,16 @@ Estado actual:
   no es Medusa. Sin contexto HTTP se aplica compatibilidad.
 - `MediaSources`, `Path`, `stream_ready` y `HideTextSubtitles` siguen igual.
 
+### Selección de biblioteca y fuentes disponibles en Status (1.2.0.18)
+
+- Cuando TOD resuelve a biblioteca o semilla local (`source` en
+  `library`/`local_seed` o `selection.reason == "library"`) sin fijar un
+  `release`, `/Medusa/Status` recomienda el `.strm` principal (sin `release`)
+  en lugar de una variante torrent fría.
+- Si TOD no fija `selection.matched_release_id`, la heurística de respaldo
+  prioriza las versiones compatibles marcadas como `available: true` antes que
+  las frías.
+
 ### Proxy TMDB para personas y créditos (1.2.0.17)
 
 - `TmdbProxyClient` amplía su allowlist con el prefijo `person/` (`person/{id}`,

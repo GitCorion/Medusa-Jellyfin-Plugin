@@ -395,6 +395,78 @@ public class DeviceNegotiationTests
         Assert.Single(source.MediaStreams!);
     }
 
+    [Fact]
+    public async Task Status_LibrarySourceDoesNotRecommendColdReleaseVariant()
+    {
+        const string libraryBody = """
+            {
+              "key": "movie:tmdb:258509",
+              "source": "library",
+              "stream_ready": true,
+              "release_id": null,
+              "recommended_release_id": null,
+              "selection": {"matched_release_id": null, "reason": "library"},
+              "versions": [
+                {"release_id":81604,"label":"1080p DTS 5.1","available":true,"compatible":true},
+                {"release_id":81606,"label":"1080p DTS-HD MA 7.1","available":false,"compatible":true}
+              ]
+            }
+            """;
+        var coldRemux = new MediaSourceInfo
+        {
+            Id = "ms-cold-81606",
+            Name = "Alvin - 1080p - DTS-HD MA 7.1",
+            Path = "http://127.0.0.1:8773/play?key=movie%3Atmdb%3A258509&download=0&release=81606",
+            Protocol = MediaProtocol.Http,
+            Container = "strm"
+        };
+        var mainStrm = new MediaSourceInfo
+        {
+            Id = "ms-main",
+            Name = "Alvin (2015)",
+            Path = "http://127.0.0.1:8773/play?key=movie%3Atmdb%3A258509&download=0",
+            Protocol = MediaProtocol.Http,
+            Container = "strm"
+        };
+        var mainStrmPath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.strm");
+        File.WriteAllText(
+            mainStrmPath,
+            "http://127.0.0.1:8773/play?key=movie%3Atmdb%3A258509&download=0\n");
+        var handler = new RecordingHandler(libraryBody);
+        var proxy = new CatalogoProxyClient(new HttpClient(handler));
+        var item = new MovieWithSources
+        {
+            Id = Guid.NewGuid(),
+            Path = mainStrmPath,
+            RunTimeTicks = 5160L * TimeSpan.TicksPerSecond,
+            Sources = new[] { coldRemux, mainStrm }
+        };
+        var library = DispatchProxy.Create<ILibraryManager, MedusaContractTests.LibraryManagerProxy>();
+        ((MedusaContractTests.LibraryManagerProxy)(object)library).Handler =
+            (method, _) => method.Name == nameof(ILibraryManager.GetItemById)
+                ? item
+                : throw new NotSupportedException(method.Name);
+        var controller = new CatalogoController(
+            library, proxy, NullLogger<CatalogoController>.Instance);
+
+        try
+        {
+            var result = await controller.Status(
+                Guid.NewGuid(), null, CancellationToken.None, supports4k: false);
+
+            var json = ToJson(Assert.IsType<OkObjectResult>(result).Value);
+            Assert.Equal("ms-main", json.GetProperty("recommended_media_source_id").GetString());
+            Assert.Equal(
+                JsonValueKind.Null,
+                json.GetProperty("recommended_release_id").ValueKind);
+            Assert.False(json.GetProperty("recommendation_pending").GetBoolean());
+        }
+        finally
+        {
+            File.Delete(mainStrmPath);
+        }
+    }
+
     private sealed class RecordingHandler(string body) : HttpMessageHandler
     {
         public List<HttpRequestMessage> Requests { get; } = new();
