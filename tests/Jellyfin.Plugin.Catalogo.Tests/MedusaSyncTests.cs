@@ -173,7 +173,63 @@ public class MedusaSyncTests
     }
 
     [Theory]
+    [InlineData("person/123")]
+    [InlineData("person/123/combined_credits")]
+    [InlineData("movie/456/credits")]
+    [InlineData("tv/789/credits")]
+    public async Task TmdbProxy_AllowsPeopleAndCreditsPaths(string path)
+    {
+        var handler = new CapturingHandler("""{"id":123}""");
+        var client = new TmdbProxyClient(
+            new HttpClient(handler), apiKeyProvider: () => "server-key");
+
+        var (status, _) = await client.GetAsync(
+            path,
+            new Dictionary<string, string?> { ["language"] = "es-ES" },
+            CancellationToken.None);
+
+        Assert.Equal(200, status);
+        var request = Assert.Single(handler.Requests);
+        var url = request.RequestUri!.ToString();
+        Assert.StartsWith($"https://api.themoviedb.org/3/{path}?", url);
+        Assert.Contains("api_key=server-key", url);
+        Assert.Contains("language=es-ES", url);
+    }
+
+    [Fact]
+    public async Task TmdbProxy_AllowsSearchPersonAndForwardsQuery()
+    {
+        var handler = new CapturingHandler("""{"page":1,"results":[]}""");
+        var client = new TmdbProxyClient(
+            new HttpClient(handler), apiKeyProvider: () => "server-key");
+        var query = new Dictionary<string, string?>
+        {
+            ["api_key"] = "client-key",
+            ["query"] = "Tom Hanks",
+            ["page"] = "1",
+            ["language"] = "es-ES",
+            ["include_adult"] = "true"
+        };
+
+        var (status, _) = await client.GetAsync(
+            "search/person", query, CancellationToken.None);
+
+        Assert.Equal(200, status);
+        var request = Assert.Single(handler.Requests);
+        var url = request.RequestUri!.AbsoluteUri;
+        Assert.StartsWith("https://api.themoviedb.org/3/search/person?", url);
+        Assert.Contains("api_key=server-key", url);
+        Assert.DoesNotContain("client-key", url);
+        Assert.DoesNotContain("include_adult", url);
+        Assert.Contains("query=Tom%20Hanks", url);
+        Assert.Contains("page=1", url);
+        Assert.Contains("language=es-ES", url);
+    }
+
+    [Theory]
     [InlineData("account/watchlist")]
+    [InlineData("search/company")]
+    [InlineData("search/person/extra")]
     [InlineData("../../movie/1")]
     [InlineData("https://evil.example/movie/1")]
     [InlineData("movie/1?api_key=leak")]

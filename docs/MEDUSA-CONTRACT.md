@@ -268,6 +268,13 @@ Estado actual:
   no es Medusa. Sin contexto HTTP se aplica compatibilidad.
 - `MediaSources`, `Path`, `stream_ready` y `HideTextSubtitles` siguen igual.
 
+### Proxy TMDB para personas y créditos (1.2.0.17)
+
+- `TmdbProxyClient` amplía su allowlist con el prefijo `person/` (`person/{id}`,
+  `person/{id}/combined_credits`), la ruta exacta `search/person` y el parámetro
+  de consulta `query` (mantiene el bloqueo sobre cualquier otra ruta `search/*`
+  o parámetro fuera de la lista).
+
 ### Refresco incremental, cambios de biblioteca y RunTimeTicks (1.2.0.16)
 
 - `GET /Medusa/Capabilities` añade las features aditivas `library-refresh` y

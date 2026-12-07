@@ -16,7 +16,13 @@ public sealed class TmdbProxyClient
         "trending/",
         "movie/",
         "tv/",
-        "discover/"
+        "discover/",
+        "person/"
+    };
+
+    private static readonly string[] AllowedExactPaths =
+    {
+        "search/person"
     };
 
     // Parámetros permitidos por el contrato del proxy. Cualquier otro se ignora
@@ -25,6 +31,7 @@ public sealed class TmdbProxyClient
     {
         "page",
         "language",
+        "query",
         "with_genres",
         "without_genres",
         "with_keywords",
@@ -112,8 +119,10 @@ public sealed class TmdbProxyClient
             return false;
         }
 
-        return AllowedPathPrefixes.Any(prefix =>
-            candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        return AllowedExactPaths.Any(exact =>
+                   string.Equals(candidate, exact, StringComparison.OrdinalIgnoreCase))
+               || AllowedPathPrefixes.Any(prefix =>
+                   candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
     }
 
     private static string BuildQuery(
