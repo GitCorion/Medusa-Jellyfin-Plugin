@@ -1,6 +1,13 @@
-# Medusa — Plugin para Jellyfin
+# Medusa-Jellyfin-Plugin
 
 <p align="center"><img src="assets/medusa-wordmark.png" width="320" alt="Medusa"></p>
+
+<p align="center">
+  <a href="https://github.com/GitCorion/Medusa-Jellyfin-Plugin/releases"><img alt="última release" src="https://img.shields.io/github/v/release/GitCorion/Medusa-Jellyfin-Plugin?style=flat-square&color=00D2FF&label=release"></a>
+  <a href="https://jellyfin.org/"><img alt="Jellyfin 12.4 o superior" src="https://img.shields.io/badge/Jellyfin-12.4%2B-00D2FF?style=flat-square"></a>
+  <a href="https://dotnet.microsoft.com/"><img alt=".NET 10" src="https://img.shields.io/badge/.NET-10-00D2FF?style=flat-square"></a>
+  <a href="LICENSE"><img alt="licencia GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-00D2FF?style=flat-square"></a>
+</p>
 
 Plugin de Jellyfin para [TOD](https://github.com/GitCorion/TOD) (*Torrent on
 Demand*). Traduce los ítems `.strm` a claves de TOD y expone en la API de
@@ -8,13 +15,13 @@ Jellyfin el estado de descarga, la preparación bajo demanda, los *leases* de
 reproducción y la negociación de versiones compatibles. No descarga torrents
 por su cuenta: delega el estado, la preparación y el streaming en TOD.
 
-## El ecosistema Medusa
+## Ecosistema Medusa
 
-| Repositorio | Función |
-|---|---|
-| [Medusa](https://github.com/GitCorion/Medusa) | Cliente nativo para Android TV y tablet. Reproduce a través de Jellyfin. |
-| **Medusa-Jellyfin-Plugin** (este repositorio) | API puente en Jellyfin (`/Medusa/Capabilities`, `/Status`, `/Prepare` y `/Lease`) y arranque rápido de `.strm`. |
-| [TOD](https://github.com/GitCorion/TOD) | Biblioteca bajo demanda: releases, cola de qBittorrent, `.strm` y streaming por rangos. |
+| Componente | Función | Cuándo hace falta |
+|---|---|---|
+| [Medusa](https://github.com/GitCorion/Medusa) | Cliente nativo para Android TV, Google TV, Fire TV y tablet que reproduce desde Jellyfin. | Siempre |
+| **Medusa-Jellyfin-Plugin** (este repositorio) | Puente entre Jellyfin y TOD: estado, preparación, *lease* y negociación de versiones. | Solo si usas TOD |
+| [TOD](https://github.com/GitCorion/TOD) | Biblioteca bajo demanda: releases, cola de qBittorrent, `.strm` y streaming por rangos. | Solo para contenido bajo demanda |
 
 ## Requisitos
 
@@ -31,9 +38,9 @@ Panel → Plugins → Repositorios → +
 https://raw.githubusercontent.com/GitCorion/Medusa-Jellyfin-Plugin/main/manifest.json
 ```
 
-Instala **Medusa** desde el catálogo de plugins y reinicia Jellyfin. Las
-actualizaciones posteriores se gestionan con la tarea programada **Actualizar
-plugins**.
+Instala el plugin **Medusa** desde el catálogo de plugins y reinicia Jellyfin.
+Las actualizaciones posteriores se gestionan con la tarea programada
+**Actualizar plugins**.
 
 Para instalación manual, detén Jellyfin, extrae la DLL del `.zip` de la release
 en `<datos de Jellyfin>/plugins/Medusa_<versión>/` y vuelve a arrancar Jellyfin.
@@ -44,14 +51,15 @@ En **Panel → Plugins → Medusa** configura:
 
 - **TOD proxy URL**: dirección local de TOD (por defecto `http://127.0.0.1:8773`).
 - **TMDB API key**: clave API de TMDB (v3) usada por el servidor para el proxy
-  `/Medusa/Tmdb/*` y por Medusa. Se guarda solo en la configuración del plugin;
-  `Capabilities` únicamente publica `tmdb_configured` y nunca la clave.
+  `/Medusa/Tmdb/*` y por el cliente Medusa. Se guarda solo en la configuración
+  del plugin; `Capabilities` únicamente publica `tmdb_configured` y nunca la
+  clave.
 - **Timeout / Prepare timeout**: tiempos máximos para consultas de estado y
   arranque en frío.
 - **Native mode (experimental)**: desactivado por defecto. Permite que clientes
-  de Jellyfin distintos de Medusa inicien la preparación de un `.strm` en frío
-  desde `PlaybackInfo` y esperen opcionalmente hasta 30 s (`Native prebuffer`)
-  antes de devolver las fuentes multimedia.
+  de Jellyfin distintos del cliente Medusa inicien la preparación de un `.strm`
+  en frío desde `PlaybackInfo` y esperen opcionalmente hasta 30 s
+  (`Native prebuffer`) antes de devolver las fuentes multimedia.
 
 ## API
 
@@ -67,7 +75,7 @@ GET /Medusa/Capabilities
 ```json
 {
   "api_version": 1,
-  "plugin_version": "1.2.0.0",
+  "plugin_version": "1.2.0.18",
   "name": "Medusa",
   "features": [
     "status",
@@ -234,10 +242,10 @@ dotnet test tests/Jellyfin.Plugin.Catalogo.Tests/Jellyfin.Plugin.Catalogo.Tests.
 
 ## Reversión
 
-Si la versión `1.2.0.0` falla, consulta [`docs/ROLLBACK.md`](docs/ROLLBACK.md):
+Si el plugin falla, consulta [`docs/ROLLBACK.md`](docs/ROLLBACK.md):
 mitigación sin desinstalar, sustitución por el DLL `1.1.4.0` y `git revert`.
 No hay migraciones de base de datos.
 
 ## Licencia
 
-GPL-3.0. Consulta [LICENSE](LICENSE).
+GPL-3.0. Consulta la [licencia](LICENSE).
