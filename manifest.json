@@ -2,8 +2,8 @@
   {
     "guid": "50c67d89-41de-4a95-84e2-4511775d4965",
     "name": "Medusa",
-    "overview": "Medusa companion API and fast start for the TOD on-demand torrent proxy.",
-    "description": "Exposes TOD status, prepare and playback lease endpoints, and starts .strm playback without waiting for Jellyfin to probe the whole torrent.",
+    "overview": "Bridge between Jellyfin and TOD for Medusa on-demand playback.",
+    "description": "Exposes TOD status, preparation, playback leases, and version negotiation, and starts .strm playback without waiting for Jellyfin to probe the whole torrent.",
     "owner": "medusa",
     "category": "General",
     "imageUrl": "https://raw.githubusercontent.com/GitCorion/Medusa-Jellyfin-Plugin/main/assets/medusa-wordmark.png",
