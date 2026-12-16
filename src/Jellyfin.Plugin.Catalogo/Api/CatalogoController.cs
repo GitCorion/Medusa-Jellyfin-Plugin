@@ -8,7 +8,10 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.IO;
 using MediaBrowser.Model.Dto;
+using Jellyfin.Data;
 using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -40,6 +43,9 @@ public class CatalogoController : ControllerBase
     private readonly ILibraryMonitor? _libraryMonitor;
     private readonly IDirectoryService? _directoryService;
     private readonly IFileSystem? _fileSystem;
+    private readonly RecommendationStore? _recommendations;
+    private readonly IUserManager? _userManager;
+    private readonly IUserDataManager? _userDataManager;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CatalogoController"/> class.
@@ -56,7 +62,10 @@ public class CatalogoController : ControllerBase
         LibraryChangeTracker? changeTracker = null,
         ILibraryMonitor? libraryMonitor = null,
         IDirectoryService? directoryService = null,
-        IFileSystem? fileSystem = null)
+        IFileSystem? fileSystem = null,
+        RecommendationStore? recommendations = null,
+        IUserManager? userManager = null,
+        IUserDataManager? userDataManager = null)
     {
         _libraryManager = libraryManager;
         _proxy = proxy;
@@ -68,6 +77,9 @@ public class CatalogoController : ControllerBase
         _libraryMonitor = libraryMonitor;
         _directoryService = directoryService;
         _fileSystem = fileSystem;
+        _recommendations = recommendations;
+        _userManager = userManager;
+        _userDataManager = userDataManager;
     }
 
     private MedusaDataStore Store => _store
@@ -78,6 +90,12 @@ public class CatalogoController : ControllerBase
 
     private TraktTokenService Trakt => _trakt
         ?? throw new InvalidOperationException("TraktTokenService is not registered.");
+
+    private RecommendationStore Recommendations => _recommendations
+        ?? throw new InvalidOperationException("RecommendationStore is not registered.");
+
+    private IUserManager UserManager => _userManager
+        ?? throw new InvalidOperationException("IUserManager is not registered.");
 
     /// <summary>
     /// Returns plugin capabilities.
@@ -105,7 +123,8 @@ public class CatalogoController : ControllerBase
                 "tmdb-proxy",
                 "trakt-sync",
                 "library-refresh",
-                "library-changes"
+                "library-changes",
+                "recommendations"
             },
             native_mode = Plugin.Instance?.Configuration.NativeMode ?? false,
             proxy_configured = !string.IsNullOrWhiteSpace(
@@ -226,6 +245,294 @@ public class CatalogoController : ControllerBase
         {
             var current = await Store.GetAsync(key);
             return StatusCode(409, TraktDto(current ?? new TraktCredentials()));
+        }
+
+        return Ok(new { deleted = true });
+    }
+
+    /// <summary>
+    /// Lists enabled Jellyfin users that can receive recommendations from the
+    /// authenticated user.
+    /// </summary>
+    [HttpGet("Recommendations/Targets")]
+    public ActionResult GetRecommendationTargets()
+    {
+        var userId = CurrentUserId();
+        if (userId is null)
+        {
+            return Unauthorized(new { error = "unauthorized", message = "Se requiere un usuario de Jellyfin." });
+        }
+
+        var users = UserManager.GetUsers()
+            .Where(u => u.Id != userId.Value && !u.HasPermission(PermissionKind.IsDisabled))
+            .OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
+            .Select(u => new
+            {
+                id = u.Id,
+                name = u.Username
+            })
+            .ToList();
+
+        return Ok(new { users });
+    }
+
+    /// <summary>
+    /// Sends a direct recommendation of an existing Jellyfin item to one or
+    /// more users.
+    /// </summary>
+    [HttpPost("Recommendations")]
+    public async Task<ActionResult> CreateRecommendation([FromBody] RecommendationCreateInput? body)
+    {
+        var userId = CurrentUserId();
+        if (userId is null)
+        {
+            return Unauthorized(new { error = "unauthorized", message = "Se requiere un usuario de Jellyfin." });
+        }
+
+        if (body?.ItemId is null || body.ItemId.Value == Guid.Empty)
+        {
+            return BadRequest(new
+            {
+                error = "invalid_item",
+                message = "item_id es obligatorio."
+            });
+        }
+
+        var recipientIds = CollectRecipientIds(body);
+        if (recipientIds.Count == 0)
+        {
+            return BadRequest(new
+            {
+                error = "invalid_recipients",
+                message = "Debes indicar al menos un usuario destino en to_user_id o to_user_ids."
+            });
+        }
+
+        var item = _libraryManager.GetItemById(body.ItemId.Value);
+        if (item is null)
+        {
+            return NotFound(new
+            {
+                error = "item_not_found",
+                message = "El ítem no existe en Jellyfin."
+            });
+        }
+
+        var sender = UserManager.GetUserById(userId.Value);
+        if (sender is not null && !CanUserAccessItem(sender, item))
+        {
+            return StatusCode(403, new
+            {
+                error = "forbidden",
+                message = "No tienes permiso para acceder a este ítem."
+            });
+        }
+
+        var validTargets = new List<Guid>();
+        var skipped = new List<object>();
+
+        foreach (var targetId in recipientIds)
+        {
+            if (targetId == Guid.Empty || targetId == userId.Value)
+            {
+                skipped.Add(new { user_id = targetId, reason = "self_or_invalid" });
+                continue;
+            }
+
+            var targetUser = UserManager.GetUserById(targetId);
+            if (targetUser is null)
+            {
+                skipped.Add(new { user_id = targetId, reason = "user_not_found" });
+                continue;
+            }
+
+            if (targetUser.HasPermission(PermissionKind.IsDisabled))
+            {
+                skipped.Add(new { user_id = targetId, reason = "user_disabled" });
+                continue;
+            }
+
+            if (!CanUserAccessItem(targetUser, item))
+            {
+                skipped.Add(new { user_id = targetId, reason = "item_not_accessible" });
+                continue;
+            }
+
+            validTargets.Add(targetId);
+        }
+
+        if (validTargets.Count == 0)
+        {
+            var firstReason = skipped.Count > 0
+                ? skipped[0].GetType().GetProperty("reason")?.GetValue(skipped[0]) as string
+                : null;
+            if (string.Equals(firstReason, "item_not_accessible", StringComparison.Ordinal))
+            {
+                return StatusCode(403, new
+                {
+                    error = "item_not_accessible",
+                    message = "Ninguno de los destinatarios tiene acceso a este ítem.",
+                    skipped
+                });
+            }
+
+            if (string.Equals(firstReason, "user_not_found", StringComparison.Ordinal))
+            {
+                return NotFound(new
+                {
+                    error = "user_not_found",
+                    message = "Ninguno de los destinatarios existe.",
+                    skipped
+                });
+            }
+
+            return BadRequest(new
+            {
+                error = "invalid_recipients",
+                message = "No hay destinatarios válidos para recomendar.",
+                skipped
+            });
+        }
+
+        var created = await Recommendations.UpsertBatchAsync(
+            userId.Value,
+            validTargets,
+            item.Id,
+            body.Note);
+        var senderName = sender?.Username ?? string.Empty;
+
+        return Ok(new
+        {
+            recommendations = created.Select(r => RecommendationDto(r, senderName, item)).ToList(),
+            skipped
+        });
+    }
+
+    /// <summary>
+    /// Lists recommendations received by the authenticated user.
+    /// </summary>
+    [HttpGet("Recommendations/Inbox")]
+    public async Task<ActionResult> GetRecommendationsInbox()
+    {
+        var userId = CurrentUserId();
+        if (userId is null)
+        {
+            return Unauthorized(new { error = "unauthorized", message = "Se requiere un usuario de Jellyfin." });
+        }
+
+        var currentUser = _userManager?.GetUserById(userId.Value);
+        var records = await Recommendations.GetInboxAsync(userId.Value);
+        var items = new List<object>();
+        var unreadCount = 0;
+        var unnotifiedCount = 0;
+
+        foreach (var record in records)
+        {
+            var item = _libraryManager.GetItemById(record.ItemId);
+            if (item is null)
+            {
+                continue;
+            }
+
+            if (currentUser is not null && !CanUserAccessItem(currentUser, item))
+            {
+                continue;
+            }
+
+            if (currentUser is not null && IsItemWatchedOrStarted(currentUser, item))
+            {
+                continue;
+            }
+
+            if (string.Equals(record.Status, RecommendationStatus.Unread, StringComparison.Ordinal))
+            {
+                unreadCount++;
+            }
+
+            if (string.IsNullOrWhiteSpace(record.NotifiedAtUtc))
+            {
+                unnotifiedCount++;
+            }
+
+            var senderName = _userManager?.GetUserById(record.FromUserId)?.Username ?? string.Empty;
+            items.Add(RecommendationDto(record, senderName, item));
+        }
+
+        return Ok(new
+        {
+            unread_count = unreadCount,
+            unnotified_count = unnotifiedCount,
+            items
+        });
+    }
+
+    /// <summary>
+    /// Marks one or more received recommendations as notified so the initial
+    /// alert is not shown again on other devices.
+    /// </summary>
+    [HttpPost("Recommendations/Notified")]
+    public async Task<ActionResult> MarkRecommendationsNotified([FromBody] RecommendationIdsInput? body)
+    {
+        var userId = CurrentUserId();
+        if (userId is null)
+        {
+            return Unauthorized(new { error = "unauthorized", message = "Se requiere un usuario de Jellyfin." });
+        }
+
+        var ids = body?.Ids ?? Array.Empty<Guid>();
+        var updated = await Recommendations.MarkNotifiedAsync(ids, userId.Value);
+        return Ok(new { updated });
+    }
+
+    /// <summary>
+    /// Marks a received recommendation as seen.
+    /// </summary>
+    [HttpPost("Recommendations/{id:guid}/Read")]
+    public async Task<ActionResult> MarkRecommendationRead(Guid id)
+    {
+        var userId = CurrentUserId();
+        if (userId is null)
+        {
+            return Unauthorized(new { error = "unauthorized", message = "Se requiere un usuario de Jellyfin." });
+        }
+
+        var (found, forbidden, record) = await Recommendations.MarkReadAsync(id, userId.Value);
+        if (!found)
+        {
+            return NotFound(new { error = "recommendation_not_found", message = "La recomendación no existe." });
+        }
+
+        if (forbidden || record is null)
+        {
+            return StatusCode(403, new { error = "forbidden", message = "No puedes modificar esta recomendación." });
+        }
+
+        var senderName = _userManager?.GetUserById(record.FromUserId)?.Username ?? string.Empty;
+        var item = _libraryManager.GetItemById(record.ItemId);
+        return Ok(RecommendationDto(record, senderName, item));
+    }
+
+    /// <summary>
+    /// Dismisses or deletes a recommendation owned by the recipient or sender.
+    /// </summary>
+    [HttpDelete("Recommendations/{id:guid}")]
+    public async Task<ActionResult> DeleteRecommendation(Guid id)
+    {
+        var userId = CurrentUserId();
+        if (userId is null)
+        {
+            return Unauthorized(new { error = "unauthorized", message = "Se requiere un usuario de Jellyfin." });
+        }
+
+        var (found, forbidden) = await Recommendations.DeleteAsync(id, userId.Value);
+        if (!found)
+        {
+            return NotFound(new { error = "recommendation_not_found", message = "La recomendación no existe." });
+        }
+
+        if (forbidden)
+        {
+            return StatusCode(403, new { error = "forbidden", message = "No puedes eliminar esta recomendación." });
         }
 
         return Ok(new { deleted = true });
@@ -851,6 +1158,85 @@ public class CatalogoController : ControllerBase
         var raw = User.FindFirst("Jellyfin-UserId")?.Value;
         return Guid.TryParse(raw, out var userId) ? userId : null;
     }
+
+    private static List<Guid> CollectRecipientIds(RecommendationCreateInput body)
+    {
+        var recipients = new List<Guid>();
+        if (body.ToUserId.HasValue)
+        {
+            recipients.Add(body.ToUserId.Value);
+        }
+
+        if (body.ToUserIds is not null)
+        {
+            recipients.AddRange(body.ToUserIds);
+        }
+
+        return recipients.Distinct().ToList();
+    }
+
+    private bool CanUserAccessItem(User user, BaseItem item)
+    {
+        if (!item.IsVisible(user))
+        {
+            return false;
+        }
+
+        if (user.HasPermission(PermissionKind.EnableAllFolders))
+        {
+            return true;
+        }
+
+        var collectionFolders = _libraryManager.GetCollectionFolders(item)?.ToList() ?? [];
+        if (collectionFolders.Count == 0)
+        {
+            return true;
+        }
+
+        var enabledFolders = user.GetPreferenceValues<Guid>(PreferenceKind.EnabledFolders);
+        return collectionFolders.Any(folder => enabledFolders.Contains(folder.Id));
+    }
+
+    private bool IsItemWatchedOrStarted(User user, BaseItem item)
+    {
+        if (_userDataManager is null)
+        {
+            return false;
+        }
+
+        var userData = _userDataManager.GetUserDataDto(item, user);
+        if (userData is null)
+        {
+            return false;
+        }
+
+        return userData.Played
+            || userData.PlaybackPositionTicks > 0
+            || userData.PlayCount > 0
+            || (userData.PlayedPercentage ?? 0) > 0;
+    }
+
+    private static object RecommendationDto(
+        RecommendationRecord record,
+        string senderName,
+        BaseItem? item) => new
+    {
+        id = record.Id,
+        from_user_id = record.FromUserId,
+        from_user_name = senderName,
+        to_user_id = record.ToUserId,
+        item_id = record.ItemId,
+        item_name = item?.Name ?? string.Empty,
+        item_type = item?.GetType().Name ?? string.Empty,
+        production_year = item?.ProductionYear,
+        note = string.IsNullOrWhiteSpace(record.Note) ? null : record.Note,
+        status = record.Status,
+        is_notified = !string.IsNullOrWhiteSpace(record.NotifiedAtUtc),
+        notified_at_utc = record.NotifiedAtUtc,
+        created_at_utc = record.CreatedAtUtc,
+        updated_at_utc = record.UpdatedAtUtc,
+        read_at_utc = record.ReadAtUtc
+    };
 
     private static object TraktDto(TraktCredentials credentials) => new
     {
@@ -1557,4 +1943,32 @@ public sealed class TraktCredentialsInput
 
     [JsonPropertyName("base_revision")]
     public int? BaseRevision { get; set; }
+}
+
+/// <summary>
+/// Cuerpo snake_case aceptado por POST /Medusa/Recommendations.
+/// Admite destinatario único (to_user_id) o múltiple (to_user_ids).
+/// </summary>
+public sealed class RecommendationCreateInput
+{
+    [JsonPropertyName("to_user_id")]
+    public Guid? ToUserId { get; set; }
+
+    [JsonPropertyName("to_user_ids")]
+    public IReadOnlyList<Guid>? ToUserIds { get; set; }
+
+    [JsonPropertyName("item_id")]
+    public Guid? ItemId { get; set; }
+
+    [JsonPropertyName("note")]
+    public string? Note { get; set; }
+}
+
+/// <summary>
+/// Cuerpo snake_case aceptado por POST /Medusa/Recommendations/Notified.
+/// </summary>
+public sealed class RecommendationIdsInput
+{
+    [JsonPropertyName("ids")]
+    public IReadOnlyList<Guid>? Ids { get; set; }
 }

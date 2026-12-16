@@ -22,6 +22,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     {
         serviceCollection.AddHttpClient<CatalogoProxyClient>();
         serviceCollection.AddSingleton<MedusaDataStore>();
+        serviceCollection.AddSingleton<RecommendationStore>();
         serviceCollection.AddSingleton<LibraryChangeTracker>();
         serviceCollection.AddHttpClient<TmdbProxyClient>();
         serviceCollection.AddHttpClient<TraktTokenService>();
