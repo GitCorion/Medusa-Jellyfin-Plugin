@@ -46,6 +46,7 @@ public class CatalogoController : ControllerBase
     private readonly RecommendationStore? _recommendations;
     private readonly IUserManager? _userManager;
     private readonly IUserDataManager? _userDataManager;
+    private readonly MediaSegmentScanService? _segmentScan;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CatalogoController"/> class.
@@ -65,7 +66,8 @@ public class CatalogoController : ControllerBase
         IFileSystem? fileSystem = null,
         RecommendationStore? recommendations = null,
         IUserManager? userManager = null,
-        IUserDataManager? userDataManager = null)
+        IUserDataManager? userDataManager = null,
+        MediaSegmentScanService? segmentScan = null)
     {
         _libraryManager = libraryManager;
         _proxy = proxy;
@@ -80,6 +82,7 @@ public class CatalogoController : ControllerBase
         _recommendations = recommendations;
         _userManager = userManager;
         _userDataManager = userDataManager;
+        _segmentScan = segmentScan;
     }
 
     private MedusaDataStore Store => _store
@@ -124,7 +127,8 @@ public class CatalogoController : ControllerBase
                 "trakt-sync",
                 "library-refresh",
                 "library-changes",
-                "recommendations"
+                "recommendations",
+                "segment-scan"
             },
             native_mode = Plugin.Instance?.Configuration.NativeMode ?? false,
             proxy_configured = !string.IsNullOrWhiteSpace(
@@ -1607,6 +1611,55 @@ public class CatalogoController : ControllerBase
             bumped,
             revision = _changeTracker?.CurrentRevision ?? 0
         });
+    }
+
+    /// <summary>
+    /// Lanza el escaneo bajo demanda de segmentos multimedia (Intro/Outro/Recap/Preview)
+    /// para un único ítem en el servidor, sin requerir permisos de administrador.
+    /// Los marcadores extraídos se guardan en Jellyfin para todos los usuarios.
+    /// </summary>
+    [HttpPost("Segments/{itemId}/Scan")]
+    public async Task<ActionResult> ScanSegments(
+        Guid itemId,
+        CancellationToken cancellationToken)
+    {
+        if (itemId == Guid.Empty)
+        {
+            return BadRequest(new { error = "invalid_item_id", message = "El itemId no es válido." });
+        }
+
+        if (_segmentScan is null)
+        {
+            return StatusCode(503, new { error = "unavailable", message = "El servicio de escaneo de segmentos no está registrado." });
+        }
+
+        var item = _libraryManager.GetItemById(itemId);
+        if (item is null)
+        {
+            return NotFound(new { error = "not_found", message = "Ítem no encontrado." });
+        }
+
+        if (_userManager is not null && CurrentUserId() is { } userId)
+        {
+            var user = _userManager.GetUserById(userId);
+            if (user is not null && !CanUserAccessItem(user, item))
+            {
+                return NotFound(new { error = "not_found", message = "Ítem no encontrado." });
+            }
+        }
+
+        var result = await _segmentScan.RequestScanForItemAsync(item, cancellationToken).ConfigureAwait(false);
+        var payload = new
+        {
+            item_id = itemId,
+            status = result.StatusKey,
+            triggered = result.Triggered,
+            count = result.Count,
+            has_intro = result.HasIntro,
+            has_outro = result.HasOutro
+        };
+
+        return result.Triggered ? Accepted(payload) : Ok(payload);
     }
 
     private BaseItem? ResolveOrCreateEpisodeFile(
