@@ -477,7 +477,12 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
                     : (int?)null;
                 try
                 {
-                    await proxy.PrepareAsync(key, resolved, runtime, cancellationToken)
+                    // El .strm principal no fija versión: se prepara sin
+                    // release para que TOD elija la mejor fuente (y refresque
+                    // en paralelo). Solo una variante con `release=` lo fija.
+                    await proxy.PrepareAsync(
+                            key, ReleaseForPrepare(releaseId), runtime,
+                            cancellationToken)
                         .ConfigureAwait(false);
                 }
                 catch (CatalogoProxyException)
@@ -485,9 +490,9 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
                     // La reproducción seguirá por el auto-prepare de /play.
                 }
 
-                status = await proxy.GetStatusAsync(key, resolved, cancellationToken)
+                status = await proxy.GetStatusAsync(key, releaseId, cancellationToken)
                     .ConfigureAwait(false);
-                var statusRelease = ReleaseId(status) ?? resolved;
+                var statusRelease = ReleaseId(status) ?? releaseId;
                 resolved = ShouldPinReleaseForMediaInfo(releaseId, status)
                     ? statusRelease
                     : null;
@@ -528,11 +533,14 @@ public sealed class CatalogoMediaSourceManager : IMediaSourceManager, IDisposabl
     }
 
     /// <summary>
-    /// Indica si TOD tiene el fichero completo. Sin datos se asume que sí,
-    /// para no ocultar subtítulos por un fallo puntual del proxy.
+    /// Release que se envía a TOD en <c>/prepare</c>. Un <c>.strm</c> principal
+    /// (sin <c>release=</c>) no debe fijar la versión activa en caché: TOD
+    /// elige y puede buscar alternativas nuevas.
     /// </summary>
-    /// <param name="status">Respuesta de /status de TOD.</param>
-    /// <returns><c>true</c> si el fichero está completo.</returns>
+    /// <param name="pinnedReleaseId">Versión fijada en la URL del .strm.</param>
+    /// <returns>El release fijado o <c>null</c>.</returns>
+    public static int? ReleaseForPrepare(int? pinnedReleaseId) => pinnedReleaseId;
+
     /// <summary>
     /// Cuando el .strm principal no fija versión y TOD resuelve el ítem desde
     /// <c>library</c>, no se debe pasar un <c>release_id</c> antiguo a

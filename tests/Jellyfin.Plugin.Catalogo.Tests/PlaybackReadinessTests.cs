@@ -179,6 +179,13 @@ public class PlaybackReadinessTests
         => Assert.Equal(expected, CatalogoMediaSourceManager.IsStrmPathOrContainer(path, container, isShortcut));
 
     [Fact]
+    public void ReleaseForPrepare_OnlyPassesExplicitlyPinnedRelease()
+    {
+        Assert.Null(CatalogoMediaSourceManager.ReleaseForPrepare(null));
+        Assert.Equal(999, CatalogoMediaSourceManager.ReleaseForPrepare(999));
+    }
+
+    [Fact]
     public void ShouldPinReleaseForMediaInfo_SkipsReleaseIdForUnpinnedLibraryStatus()
     {
         var libraryStatus = Json("{\"source\":\"library\",\"release_id\":23772}");
